@@ -12,7 +12,7 @@ image_std: [0.26862954, 0.26130258, 0.27577711]
 lora_targets: [q_proj, v_proj] # tên module attention của backbone
 
 # ---- train (giống nhau giữa các backbone, trừ khi ghi khác) ----
-arm: raw # raw | raw_aug (+ mọi rep/seam) | raw_rep (raw_aug bỏ seam); main tự đặt từng arm
+arm: raw # raw | raw_rep (raw + mọi rep); main tự đặt từng arm. Seam/raw_aug đã bỏ 02/12/2026
 run_name: null # null -> dùng tên arm
 seed: 0
 lora_r: 16

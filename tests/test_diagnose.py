@@ -25,9 +25,9 @@ def test_diagnose_outputs(data_root, tiny, tmp_path, monkeypatch, capsys):
     for h in ("## 1. AUC theo method", "## 2. Phân bố logit", "## 3 và 5.", "## 4. Quá trình train", "rep theo độ đậm r"):
         assert h in text
     s = pd.read_parquet(ck / "diagnose" / "aug_scores.parquet")
-    assert set(s.kind) == {"rep", "seam", "real"} and {"logit_raw", "logit_raw_aug"} <= set(s.columns)
+    assert set(s.kind) == {"rep", "real"} and {"logit_raw", "logit_raw_rep"} <= set(s.columns)
     assert (ck / "diagnose" / "low_rep_grid.png").exists()
-    assert "Chẩn đoán raw_aug" in capsys.readouterr().out
+    assert "Chẩn đoán raw_rep" in capsys.readouterr().out
 
 
 def test_diagnose_requires_runs(tmp_path):

@@ -116,7 +116,7 @@ def test_ensure_run_reevaluates_missing_dataset(monkeypatch, tmp_path):
     assert calls == [("eval", "raw", ("val", "ffpp_test"))]
 
 
-SEP = {"raw": 1.0, "raw_aug": 2.0, "raw_rep": 1.5}  # độ tách lớp giả theo arm (MINH HỌA)
+SEP = {"raw": 1.0, "raw_rep": 1.5}  # độ tách lớp giả theo arm (MINH HỌA)
 
 
 def fake_full(monkeypatch, data_root):
@@ -125,7 +125,7 @@ def fake_full(monkeypatch, data_root):
     def fake_train(cfg, *, resume=False, force=False, **kw):
         d = cfg.ckpt_root / cfg.run_name
         d.mkdir(parents=True, exist_ok=True)
-        stats = {"n_seam_dropped": 3} if cfg.arm == "raw_rep" else {}
+        stats = {"n_rep": 3} if cfg.arm == "raw_rep" else {}
         write_run_info(d, cfg, {"model_commit": "x", "aug_stats": stats})
         (d / "done.flag").write_text("{}")
         calls.append(("train", cfg.arm))
@@ -153,21 +153,23 @@ def _cfg_data(data_root, tmp_path, **kw):
     return TrainConfig(data_root=data_root, ckpt_root=tmp_path / "ck", **kw)
 
 
-def test_main_runs_three_arms_and_decides(data_root, tmp_path, monkeypatch):
+def test_main_runs_arms_and_decides(data_root, tmp_path, monkeypatch):
     calls = fake_full(monkeypatch, data_root)
     p = X.run_main(_cfg_data(data_root, tmp_path), B=50)
     assert [c for c in calls if c[0] == "train"] == [("train", a) for a in X.ARMS]
     out = json.loads(p.read_text(encoding="utf-8"))
     ck = tmp_path / "ck"
-    for f in ("summary.md", "videoboot.json", "realfp_raw__raw_aug.json", "realfp_raw_aug__raw_rep.json"):
+    for f in ("summary.md", "videoboot.json", "realfp_raw__raw_rep.json"):
         assert (ck / f).is_file()
+    assert not list(ck.glob("*raw_aug*"))
     d = out["decision"]
+    assert set(d) == {"R1_vs_R0", "run_R3"}
     assert d["R1_vs_R0"]["verdict"] in ("aug_helps", "aug_hurts", "null")
-    assert d["R2_vs_R1"]["verdict"] in ("seam_helps_real", "seam_hurts_real", "inconclusive")
+    assert d["R1_vs_R0"]["real_fp_verdict"] in ("b_lower_real_fp", "b_higher_real_fp", "inconclusive")
     assert isinstance(d["run_R3"], bool)
     assert set(out["mechanism"]) == set(X.ARMS)
     assert all(np.isfinite(v["rho"]) and v["n_frames"] > 0 for v in out["mechanism"].values())
-    assert out["aug_stats"]["raw_rep"] == {"n_seam_dropped": 3}
+    assert out["aug_stats"]["raw_rep"] == {"n_rep": 3}
     assert "R1 − R0" in (ck / "summary.md").read_text(encoding="utf-8")
     calls.clear()
     X.run_main(_cfg_data(data_root, tmp_path), B=50)  # chạy lại: mọi run đã có result.json -> không train/eval
@@ -201,14 +203,31 @@ def test_main_refuses_run_from_other_data(data_root, tmp_path, monkeypatch):
     assert calls == []  # kiểm trước khi train run nào
 
 
+def test_main_refuses_rep_run_when_only_aug_changed(data_root, tmp_path, monkeypatch):
+    """Sau rebuild_aug_v2: raw và params giữ nguyên, manifest_aug đổi -> run raw_rep cũ bị từ chối, raw cũ thì không."""
+    from ffd.data.ffpp import data_hashes
+
+    calls = fake_full(monkeypatch, data_root)
+    now = data_hashes(data_root)
+    stale = {**now, "manifest_sha256": {**now["manifest_sha256"], "aug": "aug_cu"}}
+    for arm in ("raw", "raw_rep"):
+        d = tmp_path / "ck" / arm
+        d.mkdir(parents=True)
+        (d / "run_info.json").write_text(json.dumps({"data_hashes": stale}))
+    with pytest.raises(ValueError, match="raw_rep.*dữ liệu khác"):
+        X.run_main(_cfg_data(data_root, tmp_path), B=10)
+    assert calls == []
+    X.check_run_data(_cfg_data(data_root, tmp_path, arm="raw", run_name="raw"))  # arm raw không đọc aug: qua
+
+
 def test_ci_verdict_and_decide():
     assert X.ci_verdict([0.01, 0.05], "p", "n") == "p"
     assert X.ci_verdict([-0.05, -0.01], "p", "n") == "n"
     assert X.ci_verdict([-0.01, 0.01], "p", "n") == "null"
 
     def vb(c_ci, f_diff):
-        return {"celebdf": {"pairs": {"raw__raw_aug": {"auc_diff": 0.03, "auc_ci95": c_ci}}},
-                "ffpp_test": {"pairs": {"raw__raw_aug": {"auc_diff": f_diff}}}}
+        return {"celebdf": {"pairs": {"raw__raw_rep": {"auc_diff": 0.03, "auc_ci95": c_ci}}},
+                "ffpp_test": {"pairs": {"raw__raw_rep": {"auc_diff": f_diff}}}}
 
     fp = {"primary": {"verdict": "inconclusive", "diff": 0.0, "ci95": [-0.01, 0.01]}}
     assert X.decide(vb([0.01, 0.05], 0.0), fp)["run_R3"] is True
@@ -225,7 +244,7 @@ def test_cli_main_parses():
 
 
 def test_main_uses_config_and_prints_settings_first(data_root, tmp_path, monkeypatch, capsys):
-    """main train 3 arm với đúng lr/p_jpeg của config; khối config hiệu lực in trước lần train đầu."""
+    """main train mọi arm với đúng lr/p_jpeg của config; khối config hiệu lực in trước lần train đầu."""
     calls = fake_full(monkeypatch, data_root)
     seen = []
     orig = X.train
@@ -235,7 +254,7 @@ def test_main_uses_config_and_prints_settings_first(data_root, tmp_path, monkeyp
         return orig(cfg, **kw)
 
     monkeypatch.setattr(X, "train", spy)
-    X.run_main(_cfg_data(data_root, tmp_path, lr=3e-4, p_jpeg=0.2, arm="raw_aug"), B=20)
+    X.run_main(_cfg_data(data_root, tmp_path, lr=3e-4, p_jpeg=0.2, arm="raw_rep"), B=20)
     assert [s[1:] for s in seen] == [(3e-4, 0.2, a, a) for a in ARMS]
     assert "Config hiệu lực" in seen[0][0] and "0.0003" in seen[0][0]
     for k in X.EFFECTIVE_KEYS:

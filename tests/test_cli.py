@@ -38,9 +38,9 @@ def test_no_pilot_command():
 
 
 def test_parse_set():
-    assert parse_sets(["lr=1e-4", "seed=2", "arm=raw_aug", "num_workers=0", "grad_checkpointing=false",
+    assert parse_sets(["lr=1e-4", "seed=2", "arm=raw_rep", "num_workers=0", "grad_checkpointing=false",
                        "tap_layers=[8,16]"]) == \
-        {"lr": 1e-4, "seed": 2, "arm": "raw_aug", "num_workers": 0, "grad_checkpointing": False, "tap_layers": [8, 16]}
+        {"lr": 1e-4, "seed": 2, "arm": "raw_rep", "num_workers": 0, "grad_checkpointing": False, "tap_layers": [8, 16]}
     with pytest.raises(ValueError):
         parse_sets(["noequals"])
 
@@ -82,13 +82,12 @@ def test_smoke_steps_lt_2():
 
 
 def test_smoke_dump_samples(data_root, tmp_path):
-    """16 ảnh mỗi loại, trải đều theo manifest_aug, chép nguyên file (dữ liệu tổng hợp MINH HỌA)."""
+    """16 ảnh rep, trải đều theo manifest_aug, chép nguyên file (dữ liệu tổng hợp MINH HỌA)."""
     pytest.importorskip("torch")
     from ffd.smoke import N_SAMPLES, dump_samples
 
-    for kind in ("rep", "seam"):
-        assert dump_samples(data_root, kind, tmp_path) == N_SAMPLES
-    assert len(list(tmp_path.glob("rep_*.jpg"))) == len(list(tmp_path.glob("seam_*.jpg"))) == 16
+    assert dump_samples(data_root, "rep", tmp_path) == N_SAMPLES
+    assert len(list(tmp_path.glob("rep_*.jpg"))) == 16 and not list(tmp_path.glob("seam_*"))
 
 
 def test_eval_refuses_overwrite_without_force(tmp_path):

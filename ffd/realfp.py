@@ -1,11 +1,11 @@
-"""So sánh tỉ lệ real bị đoán fake của hai run ở ngưỡng chọn trên FF++ val (tiêu chí R2: raw_aug → raw_rep).
+"""So sánh tỉ lệ real bị đoán fake của hai run ở ngưỡng chọn trên FF++ val (mặc định raw → raw_rep).
 
 Ngưỡng t của mỗi arm: TPR >= 0.95 trên fake val của chính arm đó; đoán fake <=> logit >= t. Ngưỡng cố định, không
 tính lại trong bootstrap; không dùng FF++ test / Celeb-DF để chọn gì.
 Chỉ số chính: tỉ lệ frame real Celeb-DF bị đoán fake, diff = b - a, CI95 paired bootstrap trên video real
 (tổng frame bị gắn fake / tổng frame), B = 4000, seed 0. AUC video: bootstrap phân tầng theo lớp.
 Đọc `<ckpt_root>/<arm>/scores_{val,ffpp_test,celebdf}.parquet`; ghi `realfp_<a>__<b>.json` và `.md` vào ckpt_root.
-Dùng: python -m ffd.realfp --config config.yaml --a raw_aug --b raw_rep (main tự gọi)
+Dùng: python -m ffd.realfp --config config.yaml --a raw --b raw_rep (main tự gọi)
 Trạng thái: chưa chạy thử trên dữ liệu thật.
 """
 from __future__ import annotations
@@ -22,13 +22,13 @@ from .io_utils import write_json_atomic
 DATASETS = ("val", "ffpp_test", "celebdf")
 TPR = 0.95
 SEED = 0
-DEFAULT_PAIR = ("raw_aug", "raw_rep")  # a có seam, b bỏ seam: cặp mà verdict được định nghĩa
+DEFAULT_PAIR = ("raw", "raw_rep")
 NOTE = ("Exploratory: 1 seed/arm, không prereg; tiêu chí đặt trước trong ke_hoach_run_v2_2026-11-26.md. CI bootstrap theo "
         "video chỉ phản ánh lấy mẫu video test, không phản ánh dao động giữa seed.")
 VERDICT_TEXT = {
-    "seam_hurts_real": "seam góp phần làm real bị đoán fake (exploratory); bắt buộc thêm seed 1, 2 cho cả hai arm",
-    "inconclusive": "không có bằng chứng seam là nguyên nhân; đóng hướng bỏ seam",
-    "seam_helps_real": "seam giúp lớp real; giữ seam",
+    "b_lower_real_fp": "b làm ít real bị đoán fake hơn a (cận trên CI95 < 0)",
+    "inconclusive": "CI95 chứa 0: không phân biệt được",
+    "b_higher_real_fp": "b làm nhiều real bị đoán fake hơn a (cận dưới CI95 > 0)",
 }
 
 
@@ -104,11 +104,12 @@ def boot_auc_video_diff(df_a, df_b, B: int = 4000, seed: int = SEED) -> dict:
 
 
 def verdict(ci95) -> str:
+    """Kết luận theo CI95 của diff = rate_b − rate_a (tỉ lệ real bị đoán fake)."""
     lo, hi = ci95
     if hi < 0:
-        return "seam_hurts_real"
+        return "b_lower_real_fp"
     if lo > 0:
-        return "seam_helps_real"
+        return "b_higher_real_fp"
     return "inconclusive"
 
 
@@ -171,10 +172,7 @@ def _markdown(o: dict) -> str:
     L += ["", "## Chỉ số chính: tỉ lệ frame real Celeb-DF bị đoán fake", "",
           f"| {a} | {b} | diff ({b} − {a}) | CI95 bootstrap theo video real |", "|---|---|---|---|",
           f"| {p['rate_a']:.4f} | {p['rate_b']:.4f} | {p['diff']:+.4f} | {_ci(p)} |", "",
-          f"**Kết luận theo tiêu chí đặt trước:** `{p['verdict']}`: {VERDICT_TEXT[p['verdict']]}.", ""]
-    if (a, b) != DEFAULT_PAIR:
-        L += [f"_Cảnh báo: nhãn kết luận chỉ có nghĩa cho cặp {DEFAULT_PAIR[0]} → {DEFAULT_PAIR[1]} (a có seam, "
-              f"b bỏ seam); với cặp {a} → {b} chỉ đọc dấu và CI của diff._", ""]
+          f"**Kết luận:** `{p['verdict']}`: {VERDICT_TEXT[p['verdict']]}.", ""]
     L += [
           "## Chỉ số phụ (mô tả)", "", f"| chỉ số | {a} | {b} | diff | CI95 |", "|---|---|---|---|---|"]
     for name, key in (("real Celeb-DF bị đoán fake, theo video", "celebdf_video_fp"),

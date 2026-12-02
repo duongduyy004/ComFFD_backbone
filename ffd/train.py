@@ -15,9 +15,10 @@ Quy ước:
 - Resume chỉ ở biên epoch, từ last.pt; best.pt và train_log.csv được đưa về khớp last.pt (bỏ phần ghi sau nó).
   train_log.csv cũ (11 cột, trước 16/11) được ghi lại với header LOG_COLS mới, ô thiếu để trống.
 - Cột `seconds` = thời gian thực của epoch (train + val). `frac_real` = tỉ lệ ảnh nhãn 0 trong epoch;
-  `frac_rep`/`frac_seam` = tỉ lệ ảnh nguồn rep/seam; `frac_jpeg` = tỉ lệ ảnh đã nén JPEG.
+  `frac_rep` = tỉ lệ ảnh nguồn rep; `frac_jpeg` = tỉ lệ ảnh đã nén JPEG. Cột `frac_seam` đã bỏ (02/12/2026);
+  train_log cũ có cột này vẫn resume được (cột thừa bị bỏ khi ghi lại).
 - Cần CUDA: không có CUDA và `allow_cpu=False` -> RuntimeError. bf16 autocast trên CUDA.
-- run_info của arm raw_aug / raw_rep có `aug_stats` (số rep, seam dùng để train).
+- run_info của arm raw_rep có `aug_stats` (số rep dùng để train).
 Trạng thái: chưa chạy thử trên GPU (chỉ test CPU với CLIP tí hon ngẫu nhiên).
 """
 from __future__ import annotations
@@ -50,7 +51,7 @@ from .stats import auc
 
 LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "val_acc", "val_precision", "val_recall", "val_f1",
-            "frac_real", "frac_rep", "frac_seam", "frac_jpeg", "seconds"]
+            "frac_real", "frac_rep", "frac_jpeg", "seconds"]
 TOL = 1e-4
 
 
@@ -170,7 +171,7 @@ def _append_log(path: Path, row: dict) -> None:
     """Ghi một dòng theo LOG_COLS; cột thiếu trong row (log cũ) để trống."""
     new = not path.exists()
     with open(path, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=LOG_COLS, restval="")
+        w = csv.DictWriter(f, fieldnames=LOG_COLS, restval="", extrasaction="ignore")  # log cũ có frac_seam
         if new:
             w.writeheader()
         w.writerow(row)
@@ -305,7 +306,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             "val_auc_frame": m["auc_frame"], "val_bce": m["bce"], "val_acc": m["acc"],
             "val_precision": m["precision"], "val_recall": m["recall"], "val_f1": m["f1"],
             "frac_real": float(np.mean(labels == 0)), "frac_rep": float(np.mean(sources == "rep")),
-            "frac_seam": float(np.mean(sources == "seam")), "frac_jpeg": n_jpeg / n,
+            "frac_jpeg": n_jpeg / n,
             "seconds": time.perf_counter() - t0})
         _atomic_save({"trainable": model.trainable_state_dict(), "optimizer": opt.state_dict(),
                       "scheduler": sched.state_dict(), "rng": _rng_state(), "epoch": epoch, "step": step,

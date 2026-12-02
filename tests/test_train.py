@@ -15,7 +15,7 @@ from ffd.config import TrainConfig  # noqa: E402
 from ffd.train import epoch_batches, is_better, train  # noqa: E402
 
 COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce", "val_acc", "val_precision", "val_recall",
-        "val_f1", "frac_real", "frac_rep", "frac_seam", "frac_jpeg", "seconds"]
+        "val_f1", "frac_real", "frac_rep", "frac_jpeg", "seconds"]
 OLD_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "frac_real", "frac_rep", "frac_seam", "frac_jpeg", "seconds"]  # log trước 16/11
 
@@ -48,7 +48,7 @@ def test_train_writes_outputs(cfg_tiny, tiny):
     d = run(cfg_tiny, tiny)
     assert d == cfg_tiny.ckpt_root / "raw"
     log = pd.read_csv(d / "train_log.csv")
-    assert list(log.columns) == COLS and len(COLS) == 15
+    assert list(log.columns) == COLS and len(COLS) == 14
     for c in ("val_auc_frame", "val_acc", "val_precision", "val_recall", "val_f1"):
         assert log[c].notna().all() and ((log[c] >= 0) & (log[c] <= 1)).all(), c
     done = json.loads((d / "done.flag").read_text())
@@ -129,7 +129,8 @@ def test_resume_keeps_patience(cfg_tiny, tiny, monkeypatch, tmp_path):
 
 
 def test_resume_with_old_11_col_log(cfg_tiny, tiny, monkeypatch, capsys):
-    """Log cũ 11 cột: resume ghi lại header 15 cột, ô thiếu để trống, epoch mới đủ chỉ số. In dòng epoch đúng mẫu."""
+    """Log cũ 11 cột (có frac_seam, trước 16/11): resume ghi lại header 14 cột hiện tại, ô thiếu để trống, cột
+    frac_seam bị bỏ, epoch mới đủ chỉ số. In dòng epoch đúng mẫu."""
     c = dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=96)
     save = T._atomic_save
 
@@ -146,7 +147,7 @@ def test_resume_with_old_11_col_log(cfg_tiny, tiny, monkeypatch, capsys):
         run(c, tiny)
     monkeypatch.setattr(T, "_atomic_save", save)
     p = c.ckpt_root / "raw" / "train_log.csv"
-    pd.read_csv(p)[OLD_COLS].to_csv(p, index=False)  # giả lập log định dạng cũ
+    pd.read_csv(p).assign(frac_seam=0.0)[OLD_COLS].to_csv(p, index=False)  # giả lập log định dạng cũ
     run(c, tiny, resume=True)
     log = pd.read_csv(p)
     assert list(log.columns) == COLS and list(log.epoch) == [1, 2]
@@ -165,14 +166,13 @@ def test_refuse_finished_run(cfg_tiny, tiny):
         run(cfg_tiny, tiny)
 
 
-def test_raw_aug_fracs(cfg_tiny, tiny):
+def test_raw_rep_fracs(cfg_tiny, tiny):
+    """Dữ liệu tổng hợp: raw 96 ảnh (16 real), rep 16; dòng seam cũ trong manifest bị bỏ qua."""
     c = dataclasses.replace(cfg_tiny, max_epochs=1, p_jpeg=1.0)
     raw = pd.read_csv(run(c, tiny) / "train_log.csv")
-    assert (raw.frac_rep + raw.frac_seam == 0).all() and (raw.frac_jpeg == 1.0).all()
-    aug = pd.read_csv(run(dataclasses.replace(c, arm="raw_aug"), tiny) / "train_log.csv")
-    assert (aug.frac_rep + aug.frac_seam > 0).all()
-    assert (aug.frac_rep == 16 / 128).all() and (aug.frac_seam == 16 / 128).all()
-    assert (aug.frac_real == (16 + 16) / 128).all()
+    assert (raw.frac_rep == 0).all() and (raw.frac_jpeg == 1.0).all() and "frac_seam" not in raw.columns
+    aug = pd.read_csv(run(dataclasses.replace(c, arm="raw_rep"), tiny) / "train_log.csv")
+    assert (aug.frac_rep == 16 / 112).all() and (aug.frac_real == 16 / 112).all()
 
 
 def test_nan_loss_writes_error(cfg_tiny, tiny, monkeypatch):
@@ -216,13 +216,10 @@ def test_train_with_spawn_worker(cfg_tiny, tiny):
     assert json.loads((d / "done.flag").read_text())["epochs_run"] == 1
 
 
-# ---- arm raw_aug / raw_rep ----
+# ---- arm raw_rep ----
 def test_train_aug_arms_record_aug_stats(cfg_tiny, tiny):
-    for arm in ("raw_aug", "raw_rep"):
-        d = run(dataclasses.replace(cfg_tiny, arm=arm, run_name=arm, max_epochs=1), tiny)
-        info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
-        st = info["aug_stats"]
-        assert st["n_rep"] > 0 and "arm_constants" not in info
-        assert (st["n_seam"] == 0 and st["n_seam_dropped"] > 0) if arm == "raw_rep" else st["n_seam"] > 0
+    d = run(dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="raw_rep", max_epochs=1), tiny)
+    info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
+    assert info["aug_stats"] == {"n_rep": 16} and "arm_constants" not in info
     d = run(dataclasses.replace(cfg_tiny, max_epochs=1), tiny)
     assert "aug_stats" not in json.loads((d / "run_info.json").read_text(encoding="utf-8"))

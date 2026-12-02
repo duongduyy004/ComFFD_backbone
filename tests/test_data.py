@@ -58,13 +58,13 @@ def test_data_hashes(data_root, tmp_path):
 
 def test_trainlist_sizes(data_root):
     raw = TrainList(data_root, "raw", 0, 0.5, 95)
-    aug = TrainList(data_root, "raw_aug", 0, 0.5, 95)
+    aug = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    # rep cộng thêm vào raw, không thay ảnh raw nào
     assert set(raw.items.source) == {"raw"} and len(aug.items) == len(raw.items) + len(aug_frames(data_root))
-    assert set(aug.items.source) == {"raw", "rep", "seam"}
+    assert list(aug.items.path[:len(raw.items)]) == list(raw.items.path)
+    assert set(aug.items.source) == {"raw", "rep"} and (aug.items[aug.items.source == "rep"].label == 1).all()
     x = raw[0]
     assert x["image"].shape == (3, 224, 224) and x["source"] == "raw" and isinstance(x["jpeg"], bool)
-    # seam là real dù method mượn mask là fake
-    assert (aug.items[aug.items.source == "seam"].label == 0).all()
 
 
 def test_trainlist_deterministic_per_epoch(data_root):
@@ -82,7 +82,7 @@ def test_trainlist_rejects_non_train_aug(data_root, tmp_path):
     m.loc[0, "tid"] = "004"  # tid của val
     m.to_parquet(p, index=False)
     with pytest.raises(LeakageError):
-        TrainList(root, "raw_aug", 0, 0.5, 95)
+        TrainList(root, "raw_rep", 0, 0.5, 95)
 
 
 def test_synth_matches_v2_contract(data_root):
@@ -146,29 +146,46 @@ def test_guard_train_allows_aug_not_test():
             allow_read("train", w)
 
 
-# ---- 3 arm ----
+# ---- 2 arm ----
 def test_arm_items_and_stats(data_root):
     raw = TrainList(data_root, "raw", 0, 0.5, 95)
     assert list(raw.items.columns) == ["path", "label", "source", "video_id"] and raw.aug_stats == {}
-    aug = TrainList(data_root, "raw_aug", 0, 0.5, 95)
-    n_seam = int((aug.items.source == "seam").sum())
-    assert aug.aug_stats == {"n_rep": int((aug.items.source == "rep").sum()), "n_seam": n_seam} and n_seam > 0
+    aug = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    assert aug.aug_stats == {"n_rep": int((aug.items.source == "rep").sum())} and aug.aug_stats["n_rep"] > 0
     for t in (raw, aug):
         assert set(t[0]) == set(t[len(t) - 1]) == {"image", "label", "source", "jpeg"}
 
 
-def test_rep_arm_is_raw_aug_without_seam(data_root):
-    """raw_rep: mọi rep của manifest_aug (không lọc, không cân bằng), bỏ hết seam."""
-    t = TrainList(data_root, "raw_rep", 0, 0.5, 95)
-    u = TrainList(data_root, "raw_aug", 0, 0.5, 95)
-    assert set(t.items.source) == {"raw", "rep"} and list(t.items.columns) == ["path", "label", "source", "video_id"]
-    assert list(t.items.path) == list(u.items[u.items.source != "seam"].path)
-    assert t.aug_stats == {"n_seam_dropped": u.aug_stats["n_seam"], "n_rep": u.aug_stats["n_rep"], "n_seam": 0}
-    assert set(t[len(t) - 1]) == {"image", "label", "source", "jpeg"}
+def test_legacy_seam_rows_never_used(data_root, tmp_path):
+    """Manifest v2 cũ còn dòng seam (nhãn 0): aug_frames bỏ chúng; tập rep giống hệt manifest mới chỉ có rep."""
+    from synth_ffpp import make_data_root
+
+    man = pd.read_parquet(data_root / "ffpp" / "manifest_aug.parquet")
+    assert (man.kind == "seam").any()  # dữ liệu tổng hợp mô phỏng manifest cũ
+    a = aug_frames(data_root)
+    assert set(a.kind) == {"rep"} and (a.label == 1).all() and len(a) == int((man.kind == "rep").sum())
+    new = make_data_root(tmp_path / "new", legacy_seam=False)
+    b = aug_frames(new)
+    assert [p.relative_to(new) for p in b.path] == [p.relative_to(data_root) for p in a.path]
+
+
+def test_aug_frames_rejects_bad_rows(data_root, tmp_path):
+    root = _copy(data_root, tmp_path / "r")
+    p = root / "ffpp" / "manifest_aug.parquet"
+    m = pd.read_parquet(p)
+    i = m.index[m.kind == "rep"][0]
+    m.loc[i, "label"] = 0
+    m.to_parquet(p, index=False)
+    with pytest.raises(ValueError, match="label"):
+        aug_frames(root)
+    m.loc[i, ["kind", "label"]] = ["other", 1]
+    m.to_parquet(p, index=False)
+    with pytest.raises(ValueError, match="kind"):
+        aug_frames(root)
 
 
 def test_trainlist_rejects_old_arms(data_root):
-    for old in ("raw_aug_filt", "raw_aug_filt_loc", "raw_rep_filt"):
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc", "raw_rep_filt"):
         with pytest.raises(ValueError):
             TrainList(data_root, old, 0, 0.5, 95)
 

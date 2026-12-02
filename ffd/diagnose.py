@@ -1,17 +1,18 @@
-"""Chẩn đoán vì sao arm raw_aug thấp hơn raw. Không train lại; chỉ đọc kết quả có sẵn và chấm bằng best.pt.
+"""Chẩn đoán arm raw_rep so với raw. Không train lại; chỉ đọc kết quả có sẵn và chấm bằng best.pt.
+(Trước 02/12/2026 so raw_aug, có seam; seam và raw_aug đã bỏ.)
 
 Ghi `<ckpt_root>/diagnose/`:
 - diagnose.md: tóm tắt 5 mục (in cả ra stdout);
-- aug_scores.parquet: logit của raw và raw_aug trên mẫu ảnh rep/seam/real gốc cùng frame (train);
+- aug_scores.parquet: logit của raw và raw_rep trên mẫu ảnh rep và real gốc cùng frame (train);
 - low_rep_grid.png: 20 cặp [real gốc | rep] có r thấp và mask nhỏ nhất, để xem bằng mắt.
 
 Mục:
 1. AUC theo method trên FF++ test (từ result.json).
 2. Phân bố logit theo lớp trên FF++ test và Celeb-DF (từ scores_*.parquet): trung vị, p90, tỉ lệ đoán fake (logit >= 0).
-3. Điểm trên ảnh tăng cường (train): rep theo r và theo nhóm mask_frac_final; seam; real gốc cùng frame.
+3. Điểm trên ảnh tăng cường (train): rep theo r và theo nhóm mask_frac_final; real gốc cùng frame.
    rep có r thấp / mask nhỏ bị chấm gần như real -> dấu hiệu nhiễu nhãn.
 4. Quá trình train: best_epoch, epochs_run, đường AUC val theo epoch (train_log.csv, done.flag).
-5. Tách rep–seam và seam–real: AUC rep vs seam quá cao kể cả khi r thấp -> có thể học dấu vết ghép/nén.
+5. Tách rep–real gốc (toàn bộ và riêng r = 0.25).
 
 Chỉ đọc ảnh train (manifest_aug, manifest_raw split train) để chấm; test/Celeb-DF chỉ đọc file điểm đã có.
 Phân tích sau khi đã xem kết quả test: chỉ để hiểu nguyên nhân, không dùng để chỉnh tham số.
@@ -36,7 +37,7 @@ from .model import Detector
 from .stats import auc
 from .train import score_frames
 
-ARMS = ("raw", "raw_aug")
+ARMS = ("raw", "raw_rep")
 R_BINS = (0.25, 0.5, 0.75, 1.0)
 
 
@@ -70,7 +71,7 @@ def per_method(ck: Path) -> str:
     for m in ("DF", "F2F", "FS", "NT", "FSh"):
         a, b = (res[x]["ffpp_test"].get("auc_per_method", {}).get(m) for x in ARMS)
         rows.append([m, tables.f4(a), tables.f4(b), tables.f4(None if a is None or b is None else b - a)])
-    return tables.md(["method", "AUC raw", "AUC raw_aug", "diff"], rows)
+    return tables.md(["method", "AUC raw", "AUC raw_rep", "diff"], rows)
 
 
 def score_dist(ck: Path) -> str:
@@ -105,16 +106,14 @@ def train_curves(ck: Path) -> str:
 
 # ---------------------------------------------------------------- 3, 5: chấm ảnh tăng cường
 def aug_sample(data_root, n_per_kind: int, seed: int = 0) -> pd.DataFrame:
-    """Mẫu rep + seam (manifest_aug, có r, mask_frac_final) và ảnh real gốc cùng (tid, frame_idx) (manifest_raw train)."""
+    """Mẫu rep (manifest_aug, có r, mask_frac_final) và ảnh real gốc cùng (tid, frame_idx) (manifest_raw train).
+    Manifest cũ còn dòng seam: bỏ qua."""
     allow_read("train", "ffpp_aug")
     root = D.ffpp_dir(data_root)
     aug = pd.read_parquet(root / "manifest_aug.parquet")
     aug["tid"] = aug.tid.astype(str)
-    parts = []
-    for kind in ("rep", "seam"):
-        g = aug[aug.kind == kind]
-        parts.append(g.sample(n=min(n_per_kind, len(g)), random_state=seed))
-    smp = pd.concat(parts, ignore_index=True)
+    g = aug[aug.kind == "rep"]
+    smp = g.sample(n=min(n_per_kind, len(g)), random_state=seed).reset_index(drop=True)
     allow_read("train", "ffpp_train")
     raw = pd.read_parquet(root / "manifest_raw.parquet")
     raw = raw[(raw.split == "train") & (raw.method == "real")].copy()
@@ -129,15 +128,15 @@ def aug_sample(data_root, n_per_kind: int, seed: int = 0) -> pd.DataFrame:
 
 
 def aug_tables(df: pd.DataFrame) -> str:
-    """df có cột kind, r, mask_frac_final, logit_raw, logit_raw_aug."""
+    """df có cột kind, r, mask_frac_final, logit_raw, logit_raw_rep."""
     out = []
     rows = []
-    for kind in ("rep", "seam", "real"):
+    for kind in ("rep", "real"):
         g = df[df.kind == kind]
         rows.append([kind, len(g), *(tables.f4(_fake_rate(g[f"logit_{a}"])) for a in ARMS),
                      *(tables.f4(np.median(g[f"logit_{a}"])) for a in ARMS)])
     out.append("Tỉ lệ đoán fake và median logit theo loại ảnh (train):\n\n" + tables.md(
-        ["loại", "n", "đoán fake raw", "đoán fake raw_aug", "median raw", "median raw_aug"], rows))
+        ["loại", "n", "đoán fake raw", "đoán fake raw_rep", "median raw", "median raw_rep"], rows))
 
     rep = df[df.kind == "rep"]
     rows = []
@@ -145,7 +144,7 @@ def aug_tables(df: pd.DataFrame) -> str:
         g = rep[np.isclose(rep.r, r)]
         rows.append([r, len(g), *(tables.f4(_fake_rate(g[f"logit_{a}"])) for a in ARMS)])
     out.append("rep theo độ đậm r (đoán fake = mô hình nhận ra là fake):\n\n" + tables.md(
-        ["r", "n", "đoán fake raw", "đoán fake raw_aug"], rows))
+        ["r", "n", "đoán fake raw", "đoán fake raw_rep"], rows))
 
     if len(rep):
         q = rep.mask_frac_final.quantile([0.25, 0.5, 0.75]).to_numpy()
@@ -156,20 +155,17 @@ def aug_tables(df: pd.DataFrame) -> str:
             lab = f"Q{i + 1} (≤ {edges[i + 1]:.4f})" if i < 3 else f"Q4 (> {edges[3]:.4f})"
             rows.append([lab, len(g), *(tables.f4(_fake_rate(g[f"logit_{a}"])) for a in ARMS)])
         out.append("rep theo diện tích mask cuối (mask_frac_final, tứ phân vị):\n\n" + tables.md(
-            ["nhóm", "n", "đoán fake raw", "đoán fake raw_aug"], rows))
+            ["nhóm", "n", "đoán fake raw", "đoán fake raw_rep"], rows))
 
-    seam, real = df[df.kind == "seam"], df[df.kind == "real"]
+    real = df[df.kind == "real"]
     rows = []
-    for name, pos, neg in (("rep vs seam", rep, seam), ("rep vs real gốc", rep, real), ("seam vs real gốc", seam, real)):
-        for r in (None, 0.25):
-            p = pos if r is None or name == "seam vs real gốc" else pos[np.isclose(pos.r, r)]
-            if r is not None and name == "seam vs real gốc":
-                continue
-            y = np.r_[np.ones(len(p)), np.zeros(len(neg))]
-            rows.append([name + ("" if r is None else f" (rep r={r})"),
-                         *(tables.f4(_safe_auc(y, np.r_[p[f"logit_{a}"], neg[f"logit_{a}"]])) for a in ARMS)])
-    out.append("Độ tách (AUC; seam vs real gốc ≈ 0.5 nghĩa là mô hình không coi đường nối là fake):\n\n" + tables.md(
-        ["cặp", "AUC raw", "AUC raw_aug"], rows))
+    for r in (None, 0.25):
+        p = rep if r is None else rep[np.isclose(rep.r, r)]
+        y = np.r_[np.ones(len(p)), np.zeros(len(real))]
+        rows.append(["rep vs real gốc" + ("" if r is None else f" (rep r={r})"),
+                     *(tables.f4(_safe_auc(y, np.r_[p[f"logit_{a}"], real[f"logit_{a}"]])) for a in ARMS)])
+    out.append("Độ tách (AUC rep vs real gốc cùng frame):\n\n" + tables.md(
+        ["cặp", "AUC raw", "AUC raw_rep"], rows))
     return "\n\n".join(out)
 
 
@@ -214,7 +210,7 @@ def diagnose(ckpt_root, *, data_root=None, n_per_kind: int = 2000, batch_size: i
     out.mkdir(parents=True, exist_ok=True)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    info = json.loads((ck / "raw_aug" / "run_info.json").read_text(encoding="utf-8"))
+    info = json.loads((ck / ARMS[1] / "run_info.json").read_text(encoding="utf-8"))
     df = aug_sample(_cfg_from_info(info, data_root).data_root, n_per_kind)
     for a in ARMS:
         _, model = _load_best(ck / a, data_root, device, vision_config)
@@ -226,12 +222,12 @@ def diagnose(ckpt_root, *, data_root=None, n_per_kind: int = 2000, batch_size: i
     n_grid = low_rep_grid(df, out / "low_rep_grid.png")
 
     parts = [
-        "# Chẩn đoán raw_aug so với raw",
+        "# Chẩn đoán raw_rep so với raw",
         "Phân tích sau khi đã xem kết quả test; chỉ để hiểu nguyên nhân, không dùng để chỉnh tham số. "
         "Ngưỡng đoán fake: logit ≥ 0.",
         "## 1. AUC theo method (FF++ test)\n\n" + per_method(ck),
         "## 2. Phân bố logit theo lớp\n\n" + score_dist(ck),
-        f"## 3 và 5. Điểm trên ảnh tăng cường (train, mẫu ≤ {n_per_kind} mỗi loại)\n\n" + aug_tables(df),
+        f"## 3 và 5. Điểm trên ảnh tăng cường (train, mẫu ≤ {n_per_kind} rep)\n\n" + aug_tables(df),
         "## 4. Quá trình train\n\n" + train_curves(ck),
         f"## Ảnh xem tay\n\n`low_rep_grid.png`: {n_grid} cặp [real gốc | rep], r thấp và mask nhỏ nhất.",
     ]

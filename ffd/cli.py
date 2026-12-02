@@ -1,6 +1,6 @@
 """CLI: python -m ffd.cli {main,train,eval,smoke,diagnose,lora-scale}.
 
-Thứ tự dùng: smoke -> main (3 arm raw, raw_aug, raw_rep; lr, p_jpeg lấy từ config).
+Thứ tự dùng: smoke -> main (2 arm raw, raw_rep; lr, p_jpeg lấy từ config).
 Import nặng (torch, model) để trễ trong từng lệnh, nên lỗi tham số thất bại nhanh.
 CLI không truyền allow_cpu (train thật cần CUDA). `--set k=v` đi qua load_train_config (khóa lạ bị từ chối).
 Trạng thái: chưa chạy thử trên GPU.
@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
         s.set_defaults(fn=fn)
         return s
 
-    m = with_config("main", _cmd_main, "train + eval raw, raw_aug, raw_rep (arm đã có result.json thì bỏ qua) "
+    m = with_config("main", _cmd_main, "train + eval raw, raw_rep (arm đã có result.json thì bỏ qua) "
                     "-> videoboot, realfp, summary.{json,md} theo tiêu chí ghi trước")
     m.add_argument("--B", type=int, default=4000, help="số vòng bootstrap")
     t = with_config("train", _cmd_train, "train một run (<ckpt_root>/<run_name>)")
@@ -166,10 +166,10 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--batch-size", type=int, default=32)
     ls.set_defaults(fn=_cmd_lora_scale)
 
-    g = sp.add_parser("diagnose", parents=[common], help="chẩn đoán raw_aug so với raw -> <ckpt_root>/diagnose/")
+    g = sp.add_parser("diagnose", parents=[common], help="chẩn đoán raw_rep so với raw -> <ckpt_root>/diagnose/")
     g.add_argument("--ckpt-root", required=True)
     g.add_argument("--data-root", default=None, help="data_root trên máy này (mặc định: theo run_info)")
-    g.add_argument("--n", type=int, default=2000, help="số ảnh rep và seam lấy mẫu mỗi loại")
+    g.add_argument("--n", type=int, default=2000, help="số ảnh rep lấy mẫu")
     g.add_argument("--batch-size", type=int, default=128)
     g.add_argument("--num-workers", type=int, default=8)
     g.set_defaults(fn=_cmd_diagnose)

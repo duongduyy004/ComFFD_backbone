@@ -13,10 +13,11 @@ from typing import Literal
 
 import yaml
 
-# R0 raw (đối chứng), R1 raw_aug (+ mọi rep/seam), R2 raw_rep (raw_aug bỏ seam). Không lọc, không cân bằng lại:
-# preprocessing đã kiểm rep thấy được, seam sạch và cân seam/rep theo target (CompFFD/ke_hoach_run_v2_2026-11-26.md).
-ARMS = ("raw", "raw_aug", "raw_rep")
-AUG_ARMS = ("raw_aug", "raw_rep")  # đọc manifest_aug
+# R0 raw (đối chứng), R1 raw_rep (raw + mọi rep). Không lọc, không cân bằng lại: preprocessing đã kiểm rep thấy được.
+# Seam (real ghép vùng từ frame lân cận, nhãn REAL) và arm raw_aug (raw + rep + seam) đã bỏ ngày 02/12/2026
+# (CompFFD/de_xuat_da_dang_fake_2026-12-02.md): ghép ảnh là chỉnh sửa nên không được mang nhãn REAL.
+ARMS = ("raw", "raw_rep")
+AUG_ARMS = ("raw_rep",)  # đọc manifest_aug
 _PATH_FIELDS = ("data_root", "ckpt_root")
 _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # Không băm đường dẫn/worker/tên run (không ảnh hưởng kết quả). grad_checkpointing: không đổi phép toán,
@@ -28,7 +29,7 @@ _HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "ru
 class TrainConfig:
     data_root: Path  # out_root của preprocessing (chứa manifest và ảnh)
     ckpt_root: Path = Path("checkpoints/clip")
-    arm: Literal["raw", "raw_aug", "raw_rep"] = "raw"
+    arm: Literal["raw", "raw_rep"] = "raw"
     run_name: str | None = None  # None -> dùng arm
     seed: int = 0
     # Backbone: đổi bằng config (backbones/<tên>/config.yaml), không sửa code. Xem ffd/backbone.py.

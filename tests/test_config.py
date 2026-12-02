@@ -16,7 +16,7 @@ def test_defaults(tmp_path):
     c = load_train_config(wr(tmp_path))
     assert (c.model_name, c.max_epochs, c.patience, c.p_jpeg, c.jpeg_q, c.arm) == \
         ("openai/clip-vit-base-patch16", 15, 5, 0.5, 95, "raw")
-    assert run_name_of(c) == "raw" and ARMS == ("raw", "raw_aug", "raw_rep")
+    assert run_name_of(c) == "raw" and ARMS == ("raw", "raw_rep")
     assert isinstance(c.data_root, Path) and isinstance(c.ckpt_root, Path)
     assert c.ckpt_root == Path("checkpoints/clip") and c.lora_targets == ("q_proj", "v_proj")
     assert c.tap_layers == () and c.batch_size == 32 and c.seed == 0
@@ -37,7 +37,7 @@ def test_backbone_keys_validated(tmp_path):
 def test_types_and_run_name(tmp_path):
     c = load_train_config(wr(tmp_path, "data_root: x\nlora_targets: [q_proj]\ntap_layers: [8]\nrun_name: foo\n"))
     assert c.lora_targets == ("q_proj",) and c.tap_layers == (8,) and run_name_of(c) == "foo"
-    assert run_name_of(load_train_config(wr(tmp_path), {"arm": "raw_aug"})) == "raw_aug"
+    assert run_name_of(load_train_config(wr(tmp_path), {"arm": "raw_rep"})) == "raw_rep"
 
 
 def test_rejects_old_keys(tmp_path):
@@ -60,10 +60,11 @@ def test_validation(tmp_path):
 
 def test_arms(tmp_path):
     from ffd.config import AUG_ARMS
-    assert AUG_ARMS == ("raw_aug", "raw_rep")
+    assert AUG_ARMS == ("raw_rep",)
     for arm in ARMS:
         assert load_train_config(wr(tmp_path), {"arm": arm}).arm == arm
-    for old in ("raw_aug_filt", "raw_aug_filt_loc", "raw_rep_filt"):  # arm cũ đã gỡ (còn ở tag detector_v1)
+    # arm cũ đã gỡ: _filt (còn ở tag detector_v1), raw_aug (có seam, bỏ 02/12/2026)
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc", "raw_rep_filt"):
         with pytest.raises(ValueError):
             load_train_config(wr(tmp_path), {"arm": old})
 

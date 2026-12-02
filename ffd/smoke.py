@@ -1,8 +1,8 @@
-"""Smoke trên GPU với backbone thật (model_name): đo VRAM đỉnh, giây/bước; chép ảnh rep/seam để duyệt bằng mắt.
+"""Smoke trên GPU với backbone thật (model_name): đo VRAM đỉnh, giây/bước; chép ảnh rep để duyệt bằng mắt.
 
 Ghi `<ckpt_root>/smoke/smoke.json` (peak_vram_gb, sec_per_step, batch_size, steps, model_revision, model_commit) và
-`<ckpt_root>/smoke/samples/{rep,seam}_XX.<đuôi gốc>` (16 ảnh mỗi loại, chép nguyên file, trải đều theo manifest_aug).
-Train trên TrainList arm raw_aug (chỉ đọc train/aug), không ghi vào run dir, không chạm val/test.
+`<ckpt_root>/smoke/samples/rep_XX.<đuôi gốc>` (16 ảnh, chép nguyên file, trải đều theo manifest_aug).
+Train trên TrainList arm raw_rep (chỉ đọc train/aug), không ghi vào run dir, không chạm val/test.
 Trạng thái: chưa chạy thử trên GPU.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ N_SAMPLES = 16
 
 
 def dump_samples(data_root, kind: str, out: Path) -> int:
-    """Chép N_SAMPLES ảnh `kind` (rep | seam) của manifest_aug, trải đều theo thứ tự đường dẫn."""
+    """Chép N_SAMPLES ảnh `kind` (rep) của manifest_aug, trải đều theo thứ tự đường dẫn."""
     from .data.ffpp import aug_frames
 
     allow_read("train", "ffpp_aug")
@@ -49,15 +49,14 @@ def smoke(cfg: TrainConfig, steps: int) -> Path:
     if not torch.cuda.is_available():
         raise RuntimeError("smoke cần CUDA (backbone thật).")
     out = Path(cfg.ckpt_root) / "smoke"
-    for kind in ("rep", "seam"):
-        dump_samples(cfg.data_root, kind, out / "samples")
+    dump_samples(cfg.data_root, "rep", out / "samples")
 
     device = torch.device("cuda")
     torch.manual_seed(cfg.seed)
     model = Detector(cfg).to(device)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    ds = TrainList(cfg.data_root, "raw_aug", cfg.seed, cfg.p_jpeg, cfg.jpeg_q)
+    ds = TrainList(cfg.data_root, "raw_rep", cfg.seed, cfg.p_jpeg, cfg.jpeg_q)
     model.train()
     torch.cuda.reset_peak_memory_stats()
     done, t0, epoch = 0, None, 0

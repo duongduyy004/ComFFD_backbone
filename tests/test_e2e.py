@@ -31,10 +31,10 @@ def test_e2e_tiny(data_root, tiny, tmp_path, monkeypatch, capsys):
         md = (ck / arm / "result.md").read_text(encoding="utf-8")
         for ds in ("val", "ffpp_test", "celebdf"):
             assert f"| {ds} | {r[ds]['n_frames']} | {r[ds]['acc']:.4f} | {r[ds]['auc']:.4f} |" in md
-    for f in ("videoboot.json", "realfp_raw__raw_aug.json", "realfp_raw_aug__raw_rep.json", "summary.json"):
+    for f in ("videoboot.json", "realfp_raw__raw_rep.json", "summary.json"):
         assert (ck / f).is_file(), f
     s = json.loads((ck / "summary.json").read_text(encoding="utf-8"))
-    assert set(s["decision"]) == {"R1_vs_R0", "R2_vs_R1", "run_R3"}
+    assert set(s["decision"]) == {"R1_vs_R0", "run_R3"}
     assert "Tổng hợp main" in capsys.readouterr().out
     # chạy lại: mọi run đã có result.json -> bỏ qua, không lỗi; summary ghi lại
     assert cli.main(["main", *common, "--B", "30"]) == 0

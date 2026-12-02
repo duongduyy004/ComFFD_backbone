@@ -10,7 +10,7 @@ Quy ước:
 - scores_{dataset}.parquet: video_id, frame_idx, label, method, logit (dataset ∈ val, ffpp_test, celebdf).
 - Dataset không nằm trong `datasets` -> không có khóa trong result.json; celebdf thiếu dữ liệu ->
   {"skipped": "không có <data_root>/celebdf/manifest.parquet"}.
-- run_info có `aug_stats` (arm raw_aug / raw_rep) -> chép nguyên vào result.json.
+- run_info có `aug_stats` (arm raw_rep) -> chép nguyên vào result.json.
 - result.md ghi nguyên tử TRƯỚC result.json (có result.json thì đã có result.md).
 Trạng thái: chưa chạy thử trên GPU.
 """

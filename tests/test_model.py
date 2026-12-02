@@ -204,7 +204,7 @@ def test_resolve_commit_from_cache_path(tmp_path, monkeypatch):
 
 def test_detector_params_all_arms(tiny):
     """Mọi arm: tham số train = LoRA + head; đầu ra chỉ có logit."""
-    for arm in ("raw", "raw_aug", "raw_rep"):
+    for arm in ("raw", "raw_rep"):
         d = Detector(cfg(arm=arm), vision_config=tiny["vision_config"])
         names = [n for n, p in d.named_parameters() if p.requires_grad]
         assert names and all("lora_" in n or n.startswith("head.") for n in names)

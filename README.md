@@ -2,16 +2,17 @@
 
 Backbone chọn bằng config, không sửa code: mỗi backbone là một thư mục `backbones/<tên>/` (xem mục Backbone). Mặc định CLIP ViT-B/16.
 
-So sánh ba arm huấn luyện trên FF++ (`ffd.config.ARMS`, thứ tự cố định):
+So sánh hai arm huấn luyện trên FF++ (`ffd.config.ARMS`, thứ tự cố định):
 
 | run | arm | dữ liệu train |
 |---|---|---|
 | R0 | `raw` | ảnh raw train (đối chứng) |
-| R1 | `raw_aug` | raw train + mọi ảnh tăng cường `rep` (nhãn 1) và `seam` (nhãn 0) của preprocessing |
-| R2 | `raw_rep` | như `raw_aug` nhưng bỏ hết `seam` (cùng tập rep) |
+| R1 | `raw_rep` | raw train + mọi ảnh tăng cường `rep` (nhãn 1) của preprocessing; rep là **cộng thêm**, không thay ảnh raw |
 
-Không lọc, không cân bằng lại ở detector: preprocessing đã kiểm rep thấy được, seam sạch và cân seam/rep theo từng
-target. Đánh giá trên FF++ val, FF++ test và Celeb-DF; so sánh mức video và tiêu chí ghi trước ở
+**Seam đã bỏ (02/12/2026)**, cùng arm `raw_aug` (raw + rep + seam): seam là real ghép vùng từ frame lân cận, mà ghép
+ảnh là chỉnh sửa nên không được mang nhãn REAL (`../de_xuat_da_dang_fake_2026-12-02.md`). Manifest v2 sinh trước ngày
+đó còn dòng `kind = seam`: `ffd.data.ffpp.aug_frames` bỏ các dòng này, nên chúng không bao giờ vào train.
+Không lọc, không cân bằng lại ở detector: preprocessing đã kiểm rep thấy được. Đánh giá trên FF++ val, FF++ test và Celeb-DF; so sánh mức video và tiêu chí ghi trước ở
 `../ke_hoach_run_v2_2026-11-26.md`. Bản detector trước (dữ liệu PNG 224, arm `raw_aug_filt`, `raw_aug_filt_loc`,
 `raw_rep_filt`, lệnh `compare`) giữ ở tag `detector_v1`.
 Trạng thái: code mới chạy test CPU (CLIP và DINOv2 tí hon, dữ liệu tổng hợp MINH HỌA); **chưa chạy thử trên GPU**.
@@ -97,15 +98,15 @@ $env:FFD_REAL_CONFIG = $cfg; python -m pytest -q --run-gpu tests/test_smoke_gpu.
 
 PowerShell, thư mục `detector/`, đã activate `.venv`.
 
-1. **smoke** (GPU, backbone thật): vài bước train, in giây/bước, VRAM đỉnh, `model_commit`; chép 16 ảnh `rep` + 16 ảnh
-   `seam` vào `<ckpt_root>/smoke/samples/` để duyệt bằng mắt. Ảnh giờ phải giải mã JPEG và resize: xem giây/bước để
+1. **smoke** (GPU, backbone thật): vài bước train (arm `raw_rep`), in giây/bước, VRAM đỉnh, `model_commit`; chép 16 ảnh
+   `rep` vào `<ckpt_root>/smoke/samples/` để duyệt bằng mắt. Ảnh giờ phải giải mã JPEG và resize: xem giây/bước để
    chọn `num_workers`.
    ```powershell
    python -m ffd.cli smoke --config $cfg --steps 50
    ```
    **Bắt buộc trước main:** chép `model_commit` in ra vào `model_revision` của config của backbone để ghim phiên bản
    model (`model_revision` vào `config_hash`; ghim sau khi main đã chạy sẽ làm run cũ báo lỗi config khác).
-2. **main**: kiểm dữ liệu, train + eval R0 → R1 → R2, rồi so sánh và áp tiêu chí.
+2. **main**: kiểm dữ liệu, train + eval R0 → R1, rồi so sánh và áp tiêu chí.
    ```powershell
    python -m ffd.cli main --config $cfg [--B 4000]
    if ($LASTEXITCODE -ne 0) { throw "main lỗi" }
@@ -114,12 +115,12 @@ PowerShell, thư mục `detector/`, đã activate `.venv`.
      đĩa mà `data_hashes` khác dữ liệu hiện tại -> lỗi.
    - In khối config hiệu lực (`data_root`, `ckpt_root`, `lr`, `p_jpeg`, `batch_size`, `max_epochs`, `patience`,
      `seed`, `grad_checkpointing`, `model_name`, `model_revision`, `num_workers`): **đọc lại trước khi để chạy**.
-   - Sau ba run: `videoboot` (gốc `raw`: AUC video, FPR@TPR95, hiệu kèm CI95), `realfp_raw__raw_aug` (mô tả),
-     `realfp_raw_aug__raw_rep` (tiêu chí R2), Spearman(face_px, logit) trên frame real Celeb-DF (kiểm cơ chế, mô tả).
+   - Sau hai run: `videoboot` (gốc `raw`: AUC video, FPR@TPR95, hiệu kèm CI95), `realfp_raw__raw_rep` (ΔFP real,
+     đồng chính), Spearman(face_px, logit) trên frame real Celeb-DF (kiểm cơ chế, mô tả).
    - Ghi `summary.{json,md}` và in `summary.md`:
      - R1 − R0: `aug_helps` (cận dưới CI95 ΔAUC video Celeb-DF > 0) / `aug_hurts` (cận trên < 0) / `null`; kèm
-       ΔAUC video FF++ test ≥ −0.005.
-     - R2 − R1: verdict của `realfp` (`seam_helps_real` / `seam_hurts_real` / `inconclusive`).
+       ΔAUC video FF++ test ≥ −0.005; kèm verdict `realfp` R1 − R0 (`b_lower_real_fp` / `b_higher_real_fp` /
+       `inconclusive`).
      - `run_R3`: chỉ khi R1 `aug_helps` và FF++ đạt.
 
 Mỗi epoch in một dòng (stderr), vd
@@ -140,20 +141,20 @@ Lệnh lẻ (khi cần):
 ```powershell
 python -m ffd.cli train --config $cfg --set arm=raw_rep [--resume | --force]   # một run; không dùng cả hai cờ
 python -m ffd.cli eval --run backbones/clip_vit_b16/checkpoints/raw [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]
-python -m ffd.videoboot --config $cfg --base raw --arms raw_aug raw_rep
-python -m ffd.realfp --config $cfg --a raw_aug --b raw_rep
+python -m ffd.videoboot --config $cfg --base raw --arms raw_rep
+python -m ffd.realfp --config $cfg --a raw --b raw_rep
 python -m ffd.cli diagnose --ckpt-root backbones/clip_vit_b16/checkpoints [--n 2000] [--num-workers 8]   # sau main
 ```
 
 `ffd.realfp`: ngưỡng t mỗi arm = TPR 0.95 trên fake FF++ val; chỉ số chính = tỉ lệ frame real Celeb-DF có logit >= t,
-diff b − a, CI95 bootstrap trên video real (B = 4000, seed 0). `verdict` chỉ có nghĩa cho cặp `raw_aug → raw_rep`;
-cặp khác thì `.md` ghi cảnh báo. Phụ: bản theo video, real FF++ test, AUC video Celeb-DF / FF++ test, theo nguồn real.
+diff b − a, CI95 bootstrap trên video real (B = 4000, seed 0). `verdict` trung tính theo CI95 của diff
+(`b_lower_real_fp` khi cận trên < 0, `b_higher_real_fp` khi cận dưới > 0, còn lại `inconclusive`). Phụ: bản theo video, real FF++ test, AUC video Celeb-DF / FF++ test, theo nguồn real.
 
-`diagnose` (không train lại): đọc `result.json`, `scores_*.parquet`, `train_log.csv` của `raw` và `raw_aug`, chấm
-`best.pt` của cả hai trên một mẫu ảnh `rep`/`seam` (train) và ảnh real gốc cùng frame, ghi
+`diagnose` (không train lại): đọc `result.json`, `scores_*.parquet`, `train_log.csv` của `raw` và `raw_rep`, chấm
+`best.pt` của cả hai trên một mẫu ảnh `rep` (train) và ảnh real gốc cùng frame, ghi
 `backbones/clip_vit_b16/checkpoints/diagnose/{diagnose.md, aug_scores.parquet, low_rep_grid.png}` và in `diagnose.md`. Mục:
 AUC theo method; phân bố logit theo lớp (FF++ test, Celeb-DF); tỉ lệ đoán fake của `rep` theo `r` và theo diện tích
-mask; độ tách rep–seam, rep–real, seam–real; best_epoch và đường AUC val. Chỉ để hiểu nguyên nhân, không dùng để
+mask; độ tách rep–real gốc; best_epoch và đường AUC val. Chỉ để hiểu nguyên nhân, không dùng để
 chỉnh tham số (đã xem kết quả test).
 
 `eval`: `--datasets` mặc định `val,ffpp_test,celebdf`; đã có `result.json` thì phải thêm `--force` (ghi đè).
@@ -166,17 +167,17 @@ Run cũ có `run_name` bắt đầu bằng `pilot/` (tạo trước 16/11) chỉ
 
 ```
 backbones/clip_vit_b16/checkpoints/
-  smoke/smoke.json, smoke/samples/{rep,seam}_00..15.jpg
-  raw/  raw_aug/  raw_rep/                           # run chính
-  videoboot.{json,md}                               # gốc raw, arm raw_aug và raw_rep
-  realfp_raw__raw_aug.{json,md}, realfp_raw_aug__raw_rep.{json,md}
+  smoke/smoke.json, smoke/samples/rep_00..15.jpg
+  raw/  raw_rep/                                    # run chính
+  videoboot.{json,md}                               # gốc raw, arm raw_rep
+  realfp_raw__raw_rep.{json,md}
   summary.{json,md}                                 # tiêu chí và kết luận của main
 ```
 
 Mỗi thư mục run: `run_info.json` (config đầy đủ, `config_hash`, `model_commit`, phiên bản thư viện, sha256 dữ liệu),
 `train_log.csv` (mỗi epoch một dòng, cột: `epoch, step, train_loss, lr, val_auc_frame, val_bce, val_acc,
-val_precision, val_recall, val_f1, frac_real, frac_rep, frac_seam, frac_jpeg, seconds`; chỉ số val ngưỡng logit >= 0,
-chỉ để theo dõi; log cũ 11 cột khi resume được ghi lại với header mới, ô thiếu để trống), `last.pt` (để resume),
+val_precision, val_recall, val_f1, frac_real, frac_rep, frac_jpeg, seconds`; chỉ số val ngưỡng logit >= 0,
+chỉ để theo dõi; log cũ khi resume được ghi lại với header mới, ô thiếu để trống, cột `frac_seam` cũ bị bỏ), `last.pt` (để resume),
 `best.pt` (epoch tốt nhất theo AUC frame val, hòa trong 1e-4 thì BCE val thấp hơn), `done.flag` (`epochs_run`,
 `best_epoch`, `stopped_early` = dừng vì patience trước `max_epochs`, `total_steps`),
 `scores_<dataset>.parquet` (logit từng frame), `result.json`, `result.md` (cùng bảng in ra lúc eval dạng Markdown:
@@ -186,7 +187,7 @@ AUC theo method).
 ## `result.json` (một run, chấm `best.pt`)
 
 - `arm`, `config` (model, commit, `lr`, `p_jpeg`, `max_epochs`, `patience`, LoRA, sha256 dữ liệu), `best_epoch`,
-  `epochs_run`, `stopped_early`, `total_steps`; arm `raw_aug`, `raw_rep` thêm `aug_stats` (chép từ `run_info.json`).
+  `epochs_run`, `stopped_early`, `total_steps`; arm `raw_rep` thêm `aug_stats` (chép từ `run_info.json`).
 - Mỗi dataset (`val`, `ffpp_test`, `celebdf`): `auc` (AUC frame, lớp dương = fake), `auc_ci95`
   (bootstrap 2000 lần trên frame, seed 0), `acc`, `f1`, `recall`, `precision`, `confusion_matrix` (ngưỡng xác suất
   0.5), `n_frames`, `n_videos`, `n_videos_dropped` (video bị preprocessing loại hẳn theo `drops.parquet`; không tính video lỗi khi

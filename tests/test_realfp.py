@@ -91,9 +91,9 @@ def test_boot_auc_video_diff():
 
 
 def test_verdict():
-    assert R.verdict([-0.1, -0.01]) == "seam_hurts_real"
+    assert R.verdict([-0.1, -0.01]) == "b_lower_real_fp"
     assert R.verdict([-0.1, 0.02]) == "inconclusive"
-    assert R.verdict([0.01, 0.1]) == "seam_helps_real"
+    assert R.verdict([0.01, 0.1]) == "b_higher_real_fp"
 
 
 def test_mismatched_video_sets_raise():
@@ -121,7 +121,7 @@ def test_compare_writes_outputs(tmp_path):
     assert set(j["thresholds"]) == {"x", "y"} and set(j["thresholds"]["x"]) == {"frame", "video"}
     p = j["primary"]
     assert set(p) >= {"rate_a", "rate_b", "diff", "ci95", "verdict"}
-    assert p["verdict"] == "seam_helps_real" and p["diff"] > 0  # y có real dịch lên +3 -> bị đoán fake nhiều hơn
+    assert p["verdict"] == "b_higher_real_fp" and p["diff"] > 0  # y có real dịch lên +3 -> bị đoán fake nhiều hơn
     s = j["secondary"]
     assert set(s) >= {"celebdf_video_fp", "ffpp_test_real_fp", "celebdf_auc_video", "ffpp_test_auc_video",
                       "celebdf_real_fp_logit0", "by_source", "inhomain_drop_gt_0_01"}
@@ -151,11 +151,9 @@ def test_main_cli_config(tmp_path):
     assert (ck / "realfp_x__y.json").is_file()
 
 
-def test_verdict_warns_for_non_default_pair(tmp_path):
+def test_verdict_neutral_wording(tmp_path):
     _two_runs(tmp_path)
     R.compare_real_fp(tmp_path, "x", "y", B=20)
-    assert "chỉ có nghĩa cho cặp raw_aug → raw_rep" in (tmp_path / "realfp_x__y.md").read_text(encoding="utf-8")
-    _write_run(tmp_path, "raw_aug", *_sets(np.random.default_rng(3), 0.0, CELEB))
-    _write_run(tmp_path, "raw_rep", *_sets(np.random.default_rng(4), 0.0, CELEB))
-    R.compare_real_fp(tmp_path, "raw_aug", "raw_rep", B=20)
-    assert "chỉ có nghĩa cho cặp" not in (tmp_path / "realfp_raw_aug__raw_rep.md").read_text(encoding="utf-8")
+    txt = (tmp_path / "realfp_x__y.md").read_text(encoding="utf-8")
+    assert "**Kết luận:**" in txt and "seam" not in txt
+    assert R.DEFAULT_PAIR == ("raw", "raw_rep")

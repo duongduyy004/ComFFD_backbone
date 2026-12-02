@@ -19,4 +19,4 @@ def test_smoke_real_model(tmp_path):
     s = json.loads(p.read_text(encoding="utf-8"))
     assert s["peak_vram_gb"] < 16 and s["sec_per_step"] > 0 and s["model_commit"]
     assert len(list((Path(p).parent / "samples").glob("rep_*"))) == 16
-    assert len(list((Path(p).parent / "samples").glob("seam_*"))) == 16
+    assert not list((Path(p).parent / "samples").glob("seam_*"))

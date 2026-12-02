@@ -1,9 +1,8 @@
 """Tập train cố định theo arm. Mỗi epoch đi hết mọi ảnh một lần (việc xáo trộn thuộc train loop).
 
 - `raw`: ảnh raw train.
-- `raw_aug`: raw train + mọi ảnh của manifest_aug (rep nhãn 1, seam nhãn 0).
-- `raw_rep`: như `raw_aug` nhưng bỏ hết seam (cùng tập rep với `raw_aug`).
-Không lọc, không cân bằng lại: preprocessing đã kiểm rep thấy được, seam sạch và cân seam/rep theo từng target.
+- `raw_rep`: raw train + mọi ảnh rep của manifest_aug (nhãn 1). Ảnh raw được giữ nguyên: rep là cộng thêm.
+Không lọc, không cân bằng lại: preprocessing đã kiểm rep thấy được. Seam đã bỏ (02/12/2026; xem `ffpp.aug_frames`).
 Ảnh ở kích thước gốc của crop; transform resize về 224.
 Trạng thái: chưa chạy thử trên dữ liệu thật.
 """
@@ -21,8 +20,8 @@ from .transforms import train_transform
 
 
 class TrainList(Dataset):
-    """items: path, label, source ∈ {raw, rep, seam}, video_id. Phần tử i -> {image, label, source, jpeg}.
-    `aug_stats`: số rep, seam đã dùng (và số seam bị bỏ ở raw_rep); rỗng ở arm raw."""
+    """items: path, label, source ∈ {raw, rep}, video_id. Phần tử i -> {image, label, source, jpeg}.
+    `aug_stats`: số rep đã dùng; rỗng ở arm raw."""
 
     def __init__(self, data_root, arm: str, seed: int, p_jpeg: float, jpeg_q: int):
         if arm not in ARMS:
@@ -38,11 +37,7 @@ class TrainList(Dataset):
             bad = sorted(set(aug.tid) - set(raw.tid.astype(str)))
             if bad:
                 raise LeakageError(f"manifest_aug có tid không thuộc train (ví dụ {bad[0]!r})")
-            if arm == "raw_rep":
-                seam = aug.kind == "seam"
-                self.aug_stats["n_seam_dropped"] = int(seam.sum())
-                aug = aug[~seam].reset_index(drop=True)
-            self.aug_stats.update(n_rep=int((aug.kind == "rep").sum()), n_seam=int((aug.kind == "seam").sum()))
+            self.aug_stats["n_rep"] = int((aug.kind == "rep").sum())
             parts.append(pd.DataFrame({"path": aug.path, "label": aug.label.astype(int), "source": aug.kind,
                                        "video_id": aug.video_id}))
         self.items = pd.concat(parts, ignore_index=True)

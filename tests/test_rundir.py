@@ -19,7 +19,7 @@ def cfg(tmp_path, **kw):
 
 def test_run_dir_layout(tmp_path):
     assert run_dir(cfg(tmp_path)) == tmp_path / "ck" / "raw"
-    assert run_dir(cfg(tmp_path, arm="raw_aug")) == tmp_path / "ck" / "raw_aug"
+    assert run_dir(cfg(tmp_path, arm="raw_rep")) == tmp_path / "ck" / "raw_rep"
     assert run_dir(cfg(tmp_path, run_name="lr1e-4")) == tmp_path / "ck" / "lr1e-4"
 
 

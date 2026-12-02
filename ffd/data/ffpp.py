@@ -52,13 +52,19 @@ def frames(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None) ->
 
 
 def aug_frames(data_root) -> pd.DataFrame:
-    """Ảnh tăng cường (chỉ video train): rep (label 1), seam (label 0). Nhãn theo `kind`, không theo `method`.
-    `mask_path` tuyệt đối như `path`; `r`, `mask_frac_final` dùng cho lọc (augfilter)."""
+    """Ảnh tăng cường rep (chỉ video train, label 1 = FAKE). `mask_path` tuyệt đối như `path`.
+
+    Manifest sinh trước 02/12/2026 còn dòng `kind == "seam"` (nhãn 0): các dòng đó bị bỏ ở đây, không bao giờ vào
+    train. Kind lạ khác hoặc rep có label != 1 -> ValueError."""
     root = ffpp_dir(data_root)
     man = _read(root / "manifest_aug.parquet")
-    bad = man.label.astype(int) != (man.kind == "rep").astype(int)
+    man = man[man.kind != "seam"]
+    odd = sorted(set(man.kind.astype(str)) - {"rep"})
+    if odd:
+        raise ValueError(f"manifest_aug có kind lạ {odd}; chỉ nhận rep")
+    bad = man.label.astype(int) != 1
     if bad.any():
-        raise ValueError(f"manifest_aug: {int(bad.sum())} dòng có label != (kind == 'rep')")
+        raise ValueError(f"manifest_aug: {int(bad.sum())} dòng rep có label != 1")
     out = man[["path", "label", "kind", "tid", "video_id", "frame_idx", "method", "r", "mask_frac_final",
                "mask_path"]].copy()
     out["tid"] = out.tid.astype(str)

@@ -1,8 +1,10 @@
 """Sinh data_root TỔNG HỢP (MINH HỌA, không phải FF++/Celeb-DF thật) đúng hợp đồng dữ liệu của preprocess_ffpp:
-<root>/ffpp/{raw/..jpg, aug/train/{rep,seam}/..jpg (+ mask .png), manifest_raw.parquet, manifest_aug.parquet, drops.parquet,
+<root>/ffpp/{raw/..jpg, aug/train/rep/..jpg (+ mask .png), manifest_raw.parquet, manifest_aug.parquet, drops.parquet,
 params.json}, <root>/celebdf/{test/..jpg, manifest.parquet, drops.parquet}. Như preprocessing v2: ảnh JPEG q95 4:4:4
 ở kích thước crop gốc, không vuông, khác nhau theo target (`w`, `h` trong manifest); mask PNG cùng kích thước với ảnh.
 Ít entropy. Không import preprocessing.
+`legacy_seam=True` (mặc định) mô phỏng manifest_aug v2 đang có trên đĩa: còn dòng `seam` (nhãn 0), sinh trước khi
+seam bị bỏ (02/12/2026). Detector phải bỏ qua các dòng đó; `legacy_seam=False` = manifest mới, chỉ có rep.
 """
 from __future__ import annotations
 
@@ -68,7 +70,7 @@ def _df(rows: list, cols: list) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
-def make_data_root(root: Path, seed: int = 0) -> Path:
+def make_data_root(root: Path, seed: int = 0, legacy_seam: bool = True) -> Path:
     rng = np.random.default_rng(seed)
     root = Path(root)
     ffpp, cel = root / "ffpp", root / "celebdf"
@@ -90,14 +92,13 @@ def make_data_root(root: Path, seed: int = 0) -> Path:
             if split != "train":
                 continue
             for f in range(N_FRAMES):
-                for kind in ("rep", "seam"):
+                for kind in ("rep", "seam") if legacy_seam else ("rep",):
                     rel = Path("aug") / "train" / kind / f"{tid}_{f:05d}.jpg"
                     _write(ffpp / rel, _img(rng, kind == "rep", hw))
                     mrel = Path("aug") / "train" / "masks" / kind / f"{tid}_{f:05d}.png"
                     mask = np.zeros(hw, np.uint8)
                     mask[_box(hw)] = 255
                     _write(ffpp / mrel, mask)
-                    # method của seam = method mượn mask (không dùng cho nhãn)
                     aug.append(_fill(AUG_COLS, path=rel.as_posix(), mask_path=mrel.as_posix(), kind=kind,
                                      label=int(kind == "rep"), tid=tid, video_id=tid, frame_idx=f,
                                      method=METHODS[f % len(METHODS)], regions="mouth",
@@ -110,7 +111,7 @@ def make_data_root(root: Path, seed: int = 0) -> Path:
         _fill(DROP_COLS, level="frame", split="test", method="NT", tid="007", video_id="007_057", frame_idx=1,
               kind="", reason="blur"),
         _fill(DROP_COLS, level="video", split="train", method="rep", tid="000", video_id="000", frame_idx=-1,
-              kind="rep", reason="no_neighbor"),
+              kind="rep", reason="lag"),
     ]
     ffpp.mkdir(parents=True, exist_ok=True)
     _df(raw, RAW_COLS).to_parquet(ffpp / "manifest_raw.parquet", index=False)

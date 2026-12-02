@@ -1,5 +1,5 @@
-"""Chạy chính (`CompFFD/ke_hoach_run_v2_2026-11-26.md`): train + eval R0 `raw`, R1 `raw_aug`, R2 `raw_rep`, rồi so sánh
-mức video và áp tiêu chí ghi trước.
+"""Chạy chính (`CompFFD/ke_hoach_run_v2_2026-11-26.md`, đã sửa 02/12/2026): train + eval R0 `raw`, R1 `raw_rep`, rồi
+so sánh mức video và áp tiêu chí ghi trước. Arm `raw_aug` (có seam) đã bỏ cùng seam.
 
 - Dữ liệu: manifest FF++ raw và Celeb-DF phải có cột `w`, `h`, `jpeg_q` (preprocessing hiện tại: JPEG kích thước gốc);
   thiếu Celeb-DF -> FileNotFoundError.
@@ -11,9 +11,9 @@ mức video và áp tiêu chí ghi trước.
   yêu cầu (hoặc celebdf skipped mà nay đã có dữ liệu) -> chỉ eval lại; có done.flag -> chỉ eval; có last.pt ->
   train(resume=True); không có gì -> train mới (còn file dở từ lần chết trước epoch 1 thì force). Không bao giờ truyền
   resume và force cùng lúc. run_info.json có config_hash khác config hiện tại -> ValueError.
-- So sánh: `videoboot` gốc `raw` (ΔAUC video, CI95), `realfp` raw→raw_aug (mô tả) và raw_aug→raw_rep (tiêu chí R2),
+- So sánh: `videoboot` gốc `raw` (ΔAUC video, CI95), `realfp` raw→raw_rep (ΔFP real, đồng chính),
   Spearman(face_px, logit) trên frame real Celeb-DF (kiểm cơ chế, mô tả).
-- Tiêu chí: R1 vs R0 theo CI95 ΔAUC video Celeb-DF (+ ΔAUC video FF++ test >= -0.005); R2 vs R1 theo verdict `realfp`.
+- Tiêu chí: R1 vs R0 theo CI95 ΔAUC video Celeb-DF (+ ΔAUC video FF++ test >= -0.005); kèm verdict `realfp` R1 − R0.
 Ghi `<ckpt_root>/summary.{json,md}`. Exploratory, 1 seed.
 Trạng thái: chưa chạy thử trên GPU.
 """
@@ -26,7 +26,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import realfp, videoboot
-from .config import ARMS, TrainConfig, config_hash
+from .config import ARMS, AUG_ARMS, TrainConfig, config_hash
 from .data import ffpp as D
 from .data.ffpp import celebdf_dir
 from .evaluate import DATASETS, evaluate_run
@@ -104,14 +104,16 @@ def check_data(data_root) -> None:
 
 
 def check_run_data(cfg: TrainConfig) -> None:
-    """Run đã có run_info.json: data_hashes lúc train phải khớp dữ liệu hiện tại."""
+    """Run đã có run_info.json: data_hashes lúc train phải khớp dữ liệu hiện tại. Arm đọc manifest_aug (AUG_ARMS) còn
+    phải khớp sha256 manifest_aug (vd sau `preprocessing/rebuild_aug_v2.py`, raw và params không đổi nhưng aug đổi)."""
     p = run_dir(cfg) / "run_info.json"
     if not p.exists():
         return
     rec = json.loads(p.read_text(encoding="utf-8")).get("data_hashes") or {}
     now = D.data_hashes(cfg.data_root)
+    aug_bad = cfg.arm in AUG_ARMS and (rec.get("manifest_sha256") or {}).get("aug") != now["manifest_sha256"]["aug"]
     if (rec.get("manifest_sha256") or {}).get("raw") != now["manifest_sha256"]["raw"] \
-            or rec.get("params_json_sha256") != now["params_json_sha256"]:
+            or rec.get("params_json_sha256") != now["params_json_sha256"] or aug_bad:
         raise ValueError(f"{p.parent}: run được train trên dữ liệu khác data_root hiện tại; "
                          "dùng ckpt_root mới")
 
@@ -133,16 +135,16 @@ def face_px_spearman(run: Path, data_root) -> dict:
     return {"rho": float(j.face_px.corr(j.logit, method="spearman")), "n_frames": int(len(j))}
 
 
-def decide(vb: dict, fp_rep: dict) -> dict:
-    """Áp tiêu chí ghi trước. vb = kết quả videoboot gốc raw; fp_rep = realfp raw_aug→raw_rep."""
-    c = vb["celebdf"]["pairs"]["raw__raw_aug"]
-    f = vb["ffpp_test"]["pairs"]["raw__raw_aug"]
+def decide(vb: dict, fp: dict) -> dict:
+    """Áp tiêu chí ghi trước. vb = kết quả videoboot gốc raw; fp = realfp raw→raw_rep."""
+    c = vb["celebdf"]["pairs"]["raw__raw_rep"]
+    f = vb["ffpp_test"]["pairs"]["raw__raw_rep"]
     r1 = ci_verdict(c["auc_ci95"], "aug_helps", "aug_hurts")
     return {
         "R1_vs_R0": {"verdict": r1, "celebdf_auc_diff": c["auc_diff"], "celebdf_auc_ci95": c["auc_ci95"],
-                     "ffpp_test_auc_diff": f["auc_diff"], "ffpp_test_ok": bool(f["auc_diff"] >= FFPP_TOL)},
-        "R2_vs_R1": {"verdict": fp_rep["primary"]["verdict"], "real_fp_diff": fp_rep["primary"]["diff"],
-                     "real_fp_ci95": fp_rep["primary"]["ci95"]},
+                     "ffpp_test_auc_diff": f["auc_diff"], "ffpp_test_ok": bool(f["auc_diff"] >= FFPP_TOL),
+                     "real_fp_verdict": fp["primary"]["verdict"], "real_fp_diff": fp["primary"]["diff"],
+                     "real_fp_ci95": fp["primary"]["ci95"]},
         "run_R3": bool(r1 == "aug_helps" and f["auc_diff"] >= FFPP_TOL),
     }
 
@@ -153,31 +155,31 @@ def _f(x, n=4):
 
 def summary_markdown(out: dict) -> str:
     d, vb = out["decision"], out["videoboot"]
-    L = ["# Tổng hợp main (R0 raw, R1 raw_aug, R2 raw_rep)", "", out["note"], "",
+    L = ["# Tổng hợp main (R0 raw, R1 raw_rep)", "", out["note"], "",
          "## AUC video", "", "| arm | FF++ test | Celeb-DF |", "|---|---|---|"]
     L += [f"| {a} | {vb['ffpp_test']['auc'][a]:.4f} | {vb['celebdf']['auc'][a]:.4f} |" for a in ARMS]
-    r1, r2 = d["R1_vs_R0"], d["R2_vs_R1"]
+    r1 = d["R1_vs_R0"]
     lo, hi = r1["celebdf_auc_ci95"]
     L += ["", "## Tiêu chí", "",
           "| so sánh | chỉ số | giá trị [CI95] | kết luận |", "|---|---|---|---|",
           f"| R1 − R0 | ΔAUC video Celeb-DF | {_f(r1['celebdf_auc_diff'])} [{_f(lo)}, {_f(hi)}] | `{r1['verdict']}` |",
           f"| R1 − R0 | ΔAUC video FF++ test (≥ {FFPP_TOL}) | {_f(r1['ffpp_test_auc_diff'])} | "
           f"{'đạt' if r1['ffpp_test_ok'] else '**không đạt**'} |",
-          f"| R2 − R1 | ΔFP real Celeb-DF (frame, ngưỡng TPR 0.95 val) | {_f(r2['real_fp_diff'])} "
-          f"[{_f(r2['real_fp_ci95'][0])}, {_f(r2['real_fp_ci95'][1])}] | `{r2['verdict']}` |",
+          f"| R1 − R0 | ΔFP real Celeb-DF (frame, ngưỡng TPR 0.95 val) | {_f(r1['real_fp_diff'])} "
+          f"[{_f(r1['real_fp_ci95'][0])}, {_f(r1['real_fp_ci95'][1])}] | `{r1['real_fp_verdict']}` |",
           "", f"Chạy R3 (arm loc, không lọc): **{'có' if d['run_R3'] else 'không'}** (chỉ khi R1 `aug_helps` và FF++ đạt).",
           "", "## Kiểm cơ chế (mô tả): Spearman(face_px, logit), frame real Celeb-DF", "",
           "| arm | rho | n frame |", "|---|---|---|"]
     L += [f"| {a} | {v['rho']:+.3f} | {v['n_frames']} |" for a, v in out["mechanism"].items()]
     L += ["", "## Số ảnh train", "", "| arm | aug_stats |", "|---|---|"]
     L += [f"| {a} | {json.dumps(out['aug_stats'].get(a, {}), ensure_ascii=False)} |" for a in ARMS]
-    L += ["", "Chi tiết: `videoboot.md`, `realfp_raw__raw_aug.md`, `realfp_raw_aug__raw_rep.md`."]
+    L += ["", "Chi tiết: `videoboot.md`, `realfp_raw__raw_rep.md`."]
     return "\n".join(L) + "\n"
 
 
 def run_main(base_cfg: TrainConfig, *, B: int = 4000, vision_config=None, allow_cpu: bool = False,
                 device=None) -> Path:
-    """Train + eval 3 arm, so sánh, áp tiêu chí. Trả đường dẫn summary.json."""
+    """Train + eval các arm trong ARMS, so sánh, áp tiêu chí. Trả đường dẫn summary.json."""
     root = Path(base_cfg.ckpt_root)
     check_data(base_cfg.data_root)
     cfgs = {a: dataclasses.replace(base_cfg, arm=a, run_name=a) for a in ARMS}
@@ -186,9 +188,8 @@ def run_main(base_cfg: TrainConfig, *, B: int = 4000, vision_config=None, allow_
     print(f"Config hiệu lực của main ({', '.join(ARMS)}):\n{effective_settings(base_cfg)}", flush=True)
     for a, c in cfgs.items():
         ensure_run(c, MAIN_DATASETS, vision_config=vision_config, allow_cpu=allow_cpu, device=device)
-    vb = videoboot.compare_video(root, "raw", ["raw_aug", "raw_rep"], B=B, name="videoboot")
-    realfp.compare_real_fp(root, "raw", "raw_aug", B=B)
-    fp_rep = realfp.compare_real_fp(root, "raw_aug", "raw_rep", B=B)
+    vb = videoboot.compare_video(root, "raw", ["raw_rep"], B=B, name="videoboot")
+    fp = realfp.compare_real_fp(root, "raw", "raw_rep", B=B)
     aug_stats = {}
     for a, c in cfgs.items():
         info = json.loads((run_dir(c) / "run_info.json").read_text(encoding="utf-8"))
@@ -197,7 +198,7 @@ def run_main(base_cfg: TrainConfig, *, B: int = 4000, vision_config=None, allow_
            "videoboot": {ds: {k: vb[ds][k] for k in ("auc", "fpr_at_tpr95", "pairs", "n_real", "n_fake")}
                          for ds in videoboot.DATASETS},
            "mechanism": {a: face_px_spearman(run_dir(c), base_cfg.data_root) for a, c in cfgs.items()},
-           "aug_stats": aug_stats, "decision": decide(vb, fp_rep)}
+           "aug_stats": aug_stats, "decision": decide(vb, fp)}
     p = root / "summary.json"
     write_json_atomic(out, p)
     md = summary_markdown(out)
