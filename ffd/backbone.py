@@ -1,6 +1,12 @@
-"""Trunk vision đóng băng + LoRA (peft); trả CLS và patch token nhiều tầng. Backbone chọn hoàn toàn bằng config.
+"""Trunk vision đóng băng + phần học (LoRA qua peft, hoặc LN-tuning); trả CLS và patch token nhiều tầng.
+Backbone chọn hoàn toàn bằng config.
 
-Khóa config quyết định backbone (xem `backbones/<tên>/config.yaml`):
+`peft`: "lora" = LoRA trên `lora_targets` (như cũ). "ln" = LN-tuning: mọi trọng số đóng băng trừ weight/bias của
+các `nn.LayerNorm` trong vision encoder (pre/post layernorm và hai LN mỗi tầng), như Yermakov và cs.
+(arXiv 2503.19683, mục 3.4: "LN-Tuning ... unfreezes linear norm layers"). `self.attn_impl` ghi cách tính attention
+thực tế (sdpa/eager), để đo tốc độ.
+
+Khóa config quyết định backbone (xem `backbones/<backbone>/<peft>/config.yaml`):
 - `model_class`: tên class trong `transformers` (vd `CLIPVisionModel`, `Dinov2Model`, `ViTModel`).
 - `model_name`, `model_revision`: checkpoint HF và commit ghim.
 - `image_mean`, `image_std`: chuẩn hóa ảnh của backbone (RGB, thang [0, 1]). Chuẩn hóa nằm trong trunk
@@ -75,7 +81,7 @@ class Normalize(nn.Module):
 class LoraTrunk(nn.Module):
     def __init__(self, model_name, lora_r, lora_alpha, lora_dropout, lora_targets, tap_layers,
                  grad_checkpointing, vision_config=None, model_revision=None, model_class="CLIPVisionModel",
-                 image_mean=CLIP_MEAN, image_std=CLIP_STD):
+                 image_mean=CLIP_MEAN, image_std=CLIP_STD, peft="lora"):
         super().__init__()
         from peft import LoraConfig, get_peft_model
 
@@ -92,9 +98,34 @@ class LoraTrunk(nn.Module):
         if grad_checkpointing:
             vit.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
             vit.enable_input_require_grads()
-        lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
-                          target_modules=list(lora_targets), bias="none")
-        self.base = get_peft_model(vit, lcfg)
+        self.peft = peft
+        self.attn_impl = str(getattr(vit.config, "_attn_implementation", None))
+        if peft == "lora":
+            lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
+                              target_modules=list(lora_targets), bias="none")
+            self.base = get_peft_model(vit, lcfg)
+        elif peft == "ln":
+            n_ln = 0
+            for m in vit.modules():
+                if isinstance(m, nn.LayerNorm):
+                    for p in m.parameters():
+                        p.requires_grad_(True)
+                    n_ln += 1
+            if n_ln == 0:
+                raise ValueError(f"peft='ln' nhưng {model_class} không có nn.LayerNorm")
+            self.base = vit
+        else:
+            raise ValueError(f"peft phải là 'lora' hoặc 'ln', nhận {peft!r}")
+
+    def ln_param_names(self) -> set:
+        """Tên (tương đối với trunk) các tham số LayerNorm đang được train (rỗng khi peft='lora')."""
+        if self.peft != "ln":
+            return set()
+        out = set()
+        for mn, m in self.named_modules():
+            if isinstance(m, nn.LayerNorm):
+                out |= {f"{mn}.{pn}" for pn, p in m.named_parameters() if p.requires_grad}
+        return out
 
     def forward(self, x):
         want = bool(self.tap_layers)

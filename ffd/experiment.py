@@ -38,7 +38,8 @@ from .train import train
 MAIN_DATASETS = ("val", "ffpp_test", "celebdf")
 # Khóa in ra đầu `main` (config hiệu lực sau --set).
 EFFECTIVE_KEYS = ("data_root", "ckpt_root", "lr", "p_jpeg", "batch_size", "max_epochs", "patience", "seed",
-                  "grad_checkpointing", "model_name", "model_revision", "num_workers")
+                  "grad_checkpointing", "model_name", "model_revision", "num_workers", "peft", "feat_norm",
+                  "select_metric")
 
 
 def effective_settings(cfg: TrainConfig) -> str:

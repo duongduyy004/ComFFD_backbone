@@ -51,8 +51,11 @@ class TrainList(Dataset):
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, i: int) -> dict:
-        rng = np.random.default_rng(io_utils.item_seed(str(self.seed), str(self.epoch), str(i)))
+    def __getitem__(self, key) -> dict:
+        """key = i (dùng self.epoch) hoặc (epoch, i) từ `train.EpochBatchSampler` (worker sống lâu không thấy
+        set_epoch của tiến trình chính, nên epoch đi kèm chỉ số). Cùng (epoch, i) -> cùng ảnh."""
+        epoch, i = key if isinstance(key, tuple) else (self.epoch, key)
+        rng = np.random.default_rng(io_utils.item_seed(str(self.seed), str(epoch), str(i)))
         x, jpg, _ = train_transform(io_utils.read_image(self._paths[i]), rng, self.p_jpeg, self.jpeg_q)
         row = self.items.iloc[i]
         return {"image": x, "label": float(row.label), "source": str(row.source), "jpeg": jpg}

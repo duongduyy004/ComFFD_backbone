@@ -1,6 +1,6 @@
 # ffd: detector backbone + LoRA (CompFFD)
 
-Backbone chọn bằng config, không sửa code: mỗi backbone là một thư mục `backbones/<tên>/` (xem mục Backbone). Mặc định CLIP ViT-B/16.
+Backbone chọn bằng config, không sửa code: mỗi backbone là một thư mục `backbones/<backbone>/`, bên trong mỗi kiểu fine-tune một thư mục con `lora/`, `ln/` (xem mục Backbone). Mặc định CLIP ViT-B/16, LoRA.
 
 So sánh hai arm huấn luyện trên FF++ (`ffd.config.ARMS`, thứ tự cố định):
 
@@ -38,18 +38,24 @@ python -c "import torch, transformers, cv2; print(torch.__version__, torch.cuda.
 
 ```
 backbones/
-  clip_vit_b16/        mặc định: openai/clip-vit-base-patch16 (86M, 12 tầng, dim 768)
-    config.yaml        config đầy đủ (backbone + train + máy)
-    README.md          model, số đo smoke, ghi chú tham số
-    checkpoints/       ckpt_root của backbone này (nội dung không lên git)
-  clip_vit_l14/        openai/clip-vit-large-patch14 (backbone của tag detector_v1)
+  clip_vit_b16/          mặc định: openai/clip-vit-base-patch16 (86M, 12 tầng, dim 768)
+    README.md            model, số đo smoke, ghi chú tham số
+    lora/                fine-tune LoRA q,v (peft: lora); config hash 5a15b889d0bf = run B16 v2
+      config.yaml        config đầy đủ (backbone + train + máy)
+      checkpoints/       ckpt_root (nội dung không lên git)
+    ln/                  LN-tuning + L2-norm CLS + chọn best theo BCE val (peft: ln)
+      config.yaml
+      checkpoints/
 ```
+
+Tên thư mục con phải trùng `peft` trong config (test `test_backbone_folders_valid`). Run B16 v2 cũ nằm ở
+`backbones/clip_vit_b16/checkpoints/` (bố cục trước 03/12/2026); không dời, chỉ đọc.
 
 Lệnh chạy từ thư mục `detector/` và trỏ `--config` vào config của backbone. Đường dẫn `ckpt_root` tương đối với
 `detector/`.
 
 ```powershell
-$cfg = "backbones/clip_vit_b16/config.yaml"      # đổi backbone = đổi dòng này
+$cfg = "backbones/clip_vit_b16/lora/config.yaml"  # đổi backbone hoặc kiểu fine-tune = đổi dòng này
 ```
 
 Sửa `data_root` trong config = `out_root` của preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm
@@ -63,7 +69,7 @@ Sửa `data_root` trong config = `out_root` của preprocessing (thư mục ch�
 | `model_name`, `model_revision` | checkpoint HF và commit ghim (`model_commit` smoke in ra) |
 | `image_mean`, `image_std` | chuẩn hóa ảnh RGB thang [0, 1] của backbone (vd ImageNet cho DINOv2) |
 | `lora_targets` | tên module attention để gắn LoRA (CLIP, DINOv2 trong transformers 5.x: `q_proj`, `v_proj`) |
-| `ckpt_root` | `backbones/<tên>/checkpoints` |
+| `ckpt_root` | `backbones/<backbone>/<peft>/checkpoints` |
 
 Điều kiện: backbone trả `hidden_states` (token 0 = CLS) và `pooler_output`, config có `num_hidden_layers`,
 `hidden_size`; ảnh vào 224×224. SigLIP (không có CLS token) không thỏa. Chuẩn hóa nằm trong model
@@ -78,9 +84,24 @@ Tham số train (giống nhau ở mọi backbone; lý do từng giá trị ghi t
 - `lr: 1.0e-4`: theo run thử `lr1e-4_p0.5` trên ViT-L, AUC frame val 0.9954 sau 3 epoch (16/11). Chưa chỉnh lại cho
   ViT-B; muốn kiểm lr thì chỉ so trên FF++ val (`ke_hoach_run_v2_2026-11-26.md` mục 6).
 - `max_epochs: 15` (27/11): v1 ViT-L dừng ở epoch 8–13, best 4–8, nên lịch cosine 30 epoch không bao giờ giảm lr.
-- `p_jpeg: 0.5`, `batch_size` 32, LoRA r16/alpha16, `patience` 5, `warmup_frac` 0.05.
+- `p_jpeg: 0.5`, `batch_size` 32, LoRA r16/alpha16, `patience` 3 (config; mặc định code là 5), `warmup_frac` 0.05.
 - `grad_checkpointing`, `num_workers`: theo máy và backbone; **không vào `config_hash`** (không đổi phép toán), cùng
   `data_root`, `ckpt_root`, `run_name`.
+
+**Chống overfit FF++ (03/12/2026; mặc định giữ hành vi cũ, khi ở giá trị mặc định không vào `config_hash`):**
+
+| khóa | giá trị | ý nghĩa |
+|---|---|---|
+| `peft` | `lora` (mặc định) \| `ln` | `ln` = LN-tuning: đóng băng mọi trọng số trừ weight/bias của LayerNorm; LayerNorm không weight decay |
+| `feat_norm` | `false` (mặc định) \| `true` | chuẩn hóa L2 đặc trưng CLS trước head |
+| `select_metric` | `auc` (mặc định) \| `bce` | metric FF++ val dùng chọn `best.pt` và đếm `patience` |
+
+Nguồn: Yermakov và cs., arXiv 2503.19683 (CLIP ViT-L/14, FF++ → Celeb-DF), Bảng 4: LN-tuning 94.88, thêm L2-norm
+96.21 AUC video CDFv2. `lora-scale` chỉ nhận run `peft: lora`.
+
+**Đo tốc độ:** `train_log.csv` có thêm `data_seconds` (vòng train chờ DataLoader) và `val_seconds`; `run_info.json`
+có `attn_implementation` và `n_trainable`. DataLoader train và val dựng một lần mỗi run, worker sống suốt run
+(`persistent_workers`); ảnh và thứ tự không đổi (test `test_persistent_workers_same_result`).
 
 Mọi khóa khác vào `config_hash`: đổi giữa các lần chạy main thì run cũ báo lỗi (xóa thư mục run hoặc đổi
 `ckpt_root`). `main` in khối config hiệu lực (`data_root`, `ckpt_root`, `lr`, `p_jpeg`, `batch_size`, `max_epochs`,
@@ -140,10 +161,10 @@ Lệnh lẻ (khi cần):
 
 ```powershell
 python -m ffd.cli train --config $cfg --set arm=raw_rep [--resume | --force]   # một run; không dùng cả hai cờ
-python -m ffd.cli eval --run backbones/clip_vit_b16/checkpoints/raw [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]
+python -m ffd.cli eval --run backbones/clip_vit_b16/lora/checkpoints/raw [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]
 python -m ffd.videoboot --config $cfg --base raw --arms raw_rep
 python -m ffd.realfp --config $cfg --a raw --b raw_rep
-python -m ffd.cli diagnose --ckpt-root backbones/clip_vit_b16/checkpoints [--n 2000] [--num-workers 8]   # sau main
+python -m ffd.cli diagnose --ckpt-root backbones/clip_vit_b16/lora/checkpoints [--n 2000] [--num-workers 8]   # sau main
 ```
 
 `ffd.realfp`: ngưỡng t mỗi arm = TPR 0.95 trên fake FF++ val; chỉ số chính = tỉ lệ frame real Celeb-DF có logit >= t,
@@ -152,7 +173,7 @@ diff b − a, CI95 bootstrap trên video real (B = 4000, seed 0). `verdict` trun
 
 `diagnose` (không train lại): đọc `result.json`, `scores_*.parquet`, `train_log.csv` của `raw` và `raw_rep`, chấm
 `best.pt` của cả hai trên một mẫu ảnh `rep` (train) và ảnh real gốc cùng frame, ghi
-`backbones/clip_vit_b16/checkpoints/diagnose/{diagnose.md, aug_scores.parquet, low_rep_grid.png}` và in `diagnose.md`. Mục:
+`backbones/clip_vit_b16/lora/checkpoints/diagnose/{diagnose.md, aug_scores.parquet, low_rep_grid.png}` và in `diagnose.md`. Mục:
 AUC theo method; phân bố logit theo lớp (FF++ test, Celeb-DF); tỉ lệ đoán fake của `rep` theo `r` và theo diện tích
 mask; độ tách rep–real gốc; best_epoch và đường AUC val. Chỉ để hiểu nguyên nhân, không dùng để
 chỉnh tham số (đã xem kết quả test).
@@ -163,10 +184,10 @@ Run cũ có `run_name` bắt đầu bằng `pilot/` (tạo trước 16/11) chỉ
 `--no-progress` (mọi lệnh) tắt thanh tiến trình ở stderr; đặt **sau** tên lệnh, vd
 `python -m ffd.cli main --no-progress --config $cfg`.
 
-## Bố cục `<ckpt_root>` (vd `backbones/clip_vit_b16/checkpoints/`)
+## Bố cục `<ckpt_root>` (vd `backbones/clip_vit_b16/lora/checkpoints/`)
 
 ```
-backbones/clip_vit_b16/checkpoints/
+backbones/clip_vit_b16/lora/checkpoints/
   smoke/smoke.json, smoke/samples/rep_00..15.jpg
   raw/  raw_rep/                                    # run chính
   videoboot.{json,md}                               # gốc raw, arm raw_rep
@@ -176,7 +197,7 @@ backbones/clip_vit_b16/checkpoints/
 
 Mỗi thư mục run: `run_info.json` (config đầy đủ, `config_hash`, `model_commit`, phiên bản thư viện, sha256 dữ liệu),
 `train_log.csv` (mỗi epoch một dòng, cột: `epoch, step, train_loss, lr, val_auc_frame, val_bce, val_acc,
-val_precision, val_recall, val_f1, frac_real, frac_rep, frac_jpeg, seconds`; chỉ số val ngưỡng logit >= 0,
+val_precision, val_recall, val_f1, frac_real, frac_rep, frac_jpeg, seconds, data_seconds, val_seconds`; chỉ số val ngưỡng logit >= 0,
 chỉ để theo dõi; log cũ khi resume được ghi lại với header mới, ô thiếu để trống, cột `frac_seam` cũ bị bỏ), `last.pt` (để resume),
 `best.pt` (epoch tốt nhất theo AUC frame val, hòa trong 1e-4 thì BCE val thấp hơn), `done.flag` (`epochs_run`,
 `best_epoch`, `stopped_early` = dừng vì patience trước `max_epochs`, `total_steps`),
@@ -204,7 +225,7 @@ Celeb-DF tốt hơn `raw` (LoRA) không. Mọi lệnh dùng `--config $cfg` (l�
 **1. Cache (GPU, một lần):**
 
 ```
-python -m ffd.features --config $cfg --check-against backbones/clip_vit_b16/checkpoints/raw
+python -m ffd.features --config $cfg --check-against backbones/clip_vit_b16/lora/checkpoints/raw
 ```
 
 Ghi `<data_root>/features/clip/<commit>/<dataset>/{cls.npy, index.parquet, state.json, meta.json}` cho `train` (raw train),
@@ -239,7 +260,7 @@ python -m ffd.probe --config $cfg --arm probe_layer --layer all       # L probe 
 Chuẩn hóa mean/std theo chiều trên train. Head khởi tạo 0. BCE, tỉ lệ lớp tự nhiên, AdamW lr 1e-3, batch 4096, tối đa
 50 epoch, patience 5 theo BCE val; weight decay chọn trong {1e-4, 1e-3, 1e-2} theo BCE val. FF++ test và Celeb-DF chỉ
 mở sau khi chốt weight decay. Thư mục cache = `--feat-root` (mặc định `<data_root>/features/clip`, cạnh dữ liệu; không làm lệch `data_hashes`) / commit (`model_revision` nếu là
-hash 40 ký tự). Run `backbones/clip_vit_b16/checkpoints/<arm>_s<seed>/` (`probe_layer<l>_s<seed>`): `run_info.json` (slot, hằng số,
+hash 40 ký tự). Run `backbones/clip_vit_b16/lora/checkpoints/<arm>_s<seed>/` (`probe_layer<l>_s<seed>`): `run_info.json` (slot, hằng số,
 meta cache, wd chọn, `alpha` của gate), `train_log.csv`, `head.pt`, `scores_{val,ffpp_test,celebdf}.parquet` (cùng cột,
 cùng thứ tự với `ffd.evaluate`, nên `ffd.realfp` dùng được), `result.json`. Có `result.json` thì bỏ qua (`--force` để
 chạy lại); `run_info.json` có hằng số/slot/cache khác -> `ValueError`.
@@ -251,7 +272,7 @@ python -m ffd.videoboot --config $cfg --base raw --arms probe_last_s0 probe_mult
 python -m ffd.realfp --config $cfg --a raw --b probe_multi_s0
 ```
 
-`ffd.videoboot` ghi `backbones/clip_vit_b16/checkpoints/videoboot_<base>.{json,md}` (`--name` để đổi tên; `main` dùng tên `videoboot`): AUC
+`ffd.videoboot` ghi `backbones/clip_vit_b16/lora/checkpoints/videoboot_<base>.{json,md}` (`--name` để đổi tên; `main` dùng tên `videoboot`): AUC
 video và FPR@TPR95 video từng arm trên FF++ test và Celeb-DF, hiệu arm − gốc kèm CI95 (bootstrap phân tầng theo lớp,
 B = 4000, seed 0), tương quan điểm video real giữa gốc và arm.
 Chỉ số chính spec v6: ΔAUC video Celeb-DF của `probe_multi_s0`; đồng chính: ΔFPR@TPR95. Tiêu chí ở spec mục 4.

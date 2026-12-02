@@ -15,7 +15,7 @@ from ffd.config import TrainConfig  # noqa: E402
 from ffd.train import epoch_batches, is_better, train  # noqa: E402
 
 COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce", "val_acc", "val_precision", "val_recall",
-        "val_f1", "frac_real", "frac_rep", "frac_jpeg", "seconds"]
+        "val_f1", "frac_real", "frac_rep", "frac_jpeg", "seconds", "data_seconds", "val_seconds"]
 OLD_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "frac_real", "frac_rep", "frac_seam", "frac_jpeg", "seconds"]  # log trước 16/11
 
@@ -32,12 +32,13 @@ def run(cfg, tiny, **kw):
 
 
 def scripted(monkeypatch, aucs, bce=0.5):
-    """Thay val bằng chuỗi AUC cho sẵn (theo thứ tự gọi); trả list đếm số lần gọi."""
+    """Thay val bằng chuỗi AUC (và BCE: số hoặc list) cho sẵn theo thứ tự gọi; trả list đếm số lần gọi."""
     calls = []
 
-    def fake(model, val_df, cfg, device):
+    def fake(model, val_df, cfg, device, loader=None):
         calls.append(1)
-        return {"auc_frame": aucs[len(calls) - 1], "bce": bce, "acc": 0.5, "precision": 0.5, "recall": 0.5,
+        b = bce[len(calls) - 1] if isinstance(bce, (list, tuple)) else bce
+        return {"auc_frame": aucs[len(calls) - 1], "bce": b, "acc": 0.5, "precision": 0.5, "recall": 0.5,
                 "f1": 0.5}
 
     monkeypatch.setattr(T, "_validate", fake)
@@ -48,7 +49,9 @@ def test_train_writes_outputs(cfg_tiny, tiny):
     d = run(cfg_tiny, tiny)
     assert d == cfg_tiny.ckpt_root / "raw"
     log = pd.read_csv(d / "train_log.csv")
-    assert list(log.columns) == COLS and len(COLS) == 14
+    assert list(log.columns) == COLS and len(COLS) == 16
+    assert (log.data_seconds >= 0).all() and (log.val_seconds > 0).all()
+    assert (log.data_seconds + log.val_seconds <= log.seconds + 1e-6).all()
     for c in ("val_auc_frame", "val_acc", "val_precision", "val_recall", "val_f1"):
         assert log[c].notna().all() and ((log[c] >= 0) & (log[c] <= 1)).all(), c
     done = json.loads((d / "done.flag").read_text())
@@ -120,7 +123,8 @@ def test_resume_keeps_patience(cfg_tiny, tiny, monkeypatch, tmp_path):
     run(c, tiny, resume=True)  # bad_epochs = 1 đọc từ last.pt -> dừng sau epoch 4
     assert len(calls) == 4
     a, b = pd.read_csv(ref / "train_log.csv"), pd.read_csv(d / "train_log.csv")
-    pd.testing.assert_frame_equal(a.drop(columns="seconds"), b.drop(columns="seconds"))
+    timing = ["seconds", "data_seconds", "val_seconds"]  # thời gian thực, khác nhau giữa hai lần chạy
+    pd.testing.assert_frame_equal(a.drop(columns=timing), b.drop(columns=timing))
     assert json.loads((ref / "done.flag").read_text()) == json.loads((d / "done.flag").read_text())
     ba = torch.load(ref / "best.pt", map_location="cpu", weights_only=False)
     bb = torch.load(d / "best.pt", map_location="cpu", weights_only=False)
@@ -129,7 +133,7 @@ def test_resume_keeps_patience(cfg_tiny, tiny, monkeypatch, tmp_path):
 
 
 def test_resume_with_old_11_col_log(cfg_tiny, tiny, monkeypatch, capsys):
-    """Log cũ 11 cột (có frac_seam, trước 16/11): resume ghi lại header 14 cột hiện tại, ô thiếu để trống, cột
+    """Log cũ 11 cột (có frac_seam, trước 16/11): resume ghi lại header 16 cột hiện tại, ô thiếu để trống, cột
     frac_seam bị bỏ, epoch mới đủ chỉ số. In dòng epoch đúng mẫu."""
     c = dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=96)
     save = T._atomic_save
@@ -223,3 +227,75 @@ def test_train_aug_arms_record_aug_stats(cfg_tiny, tiny):
     assert info["aug_stats"] == {"n_rep": 16} and "arm_constants" not in info
     d = run(dataclasses.replace(cfg_tiny, max_epochs=1), tiny)
     assert "aug_stats" not in json.loads((d / "run_info.json").read_text(encoding="utf-8"))
+
+
+# ---- chống overfit: select_metric, peft ln (03/12/2026) ----
+def test_is_better_and_improved_bce():
+    assert T.is_better((0.90, 0.20), (0.99, 0.30), metric="bce")  # BCE thấp hơn thắng dù AUC thấp hơn
+    assert not T.is_better((0.99, 0.30), (0.90, 0.20), metric="bce")
+    assert T.is_better((0.95, 0.20), (0.90, 0.20 + 5e-5), metric="bce")  # hòa BCE -> AUC cao hơn
+    assert T.improved((0.5, 0.19), (0.5, 0.2), metric="bce") and not T.improved((0.9, 0.2), (0.5, 0.2), metric="bce")
+    assert T.is_better((0.99, 0.30), (0.90, 0.20)) and T.improved((0.99, 0.3), (0.9, 0.2))  # mặc định auc như cũ
+
+
+def test_select_metric_bce_picks_lowest_val_bce(cfg_tiny, tiny, monkeypatch):
+    """AUC tăng dần nhưng BCE thấp nhất ở epoch 1 -> best.pt epoch 1, dừng sau patience epoch không giảm BCE."""
+    scripted(monkeypatch, [0.90, 0.95, 0.99, 0.995], bce=[0.10, 0.20, 0.30, 0.40])
+    c = dataclasses.replace(cfg_tiny, select_metric="bce", max_epochs=4, patience=2, batch_size=96)
+    d = run(c, tiny)
+    done = json.loads((d / "done.flag").read_text())
+    assert done["best_epoch"] == 1 and done["epochs_run"] == 3 and done["stopped_early"] is True
+    assert torch.load(d / "best.pt", map_location="cpu", weights_only=False)["bce"] == 0.10
+
+
+def test_ln_tuning_trains_only_layernorm_and_head(cfg_tiny, tiny):
+    c = dataclasses.replace(cfg_tiny, peft="ln", max_epochs=1, batch_size=96)
+    d = run(c, tiny)
+    sd = torch.load(d / "best.pt", map_location="cpu", weights_only=False)["trainable"]
+    assert sd and all("norm" in k or k.startswith("head.") for k in sd)  # pre_layrnorm, layer_norm1/2, post_layernorm
+    assert not any("lora_" in k for k in sd)
+    info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
+    assert info["config"]["peft"] == "ln" and info["n_trainable"] == sum(v.numel() for v in sd.values())
+    assert "attn_implementation" in info
+
+
+def test_ln_tuning_layernorm_has_no_weight_decay(cfg_tiny, tiny, monkeypatch):
+    seen = {}
+    orig = torch.optim.AdamW
+
+    def spy(groups, **kw):
+        seen["groups"] = groups
+        return orig(groups, **kw)
+
+    monkeypatch.setattr(torch.optim, "AdamW", spy)
+    run(dataclasses.replace(cfg_tiny, peft="ln", max_epochs=1, batch_size=96), tiny)
+    g = seen["groups"]
+    assert len(g) == 2 and g[1]["weight_decay"] == 0.0 and g[0]["weight_decay"] == cfg_tiny.weight_decay
+    assert len(g[0]["params"]) == 2  # chỉ head (weight, bias)
+    seen.clear()
+    run(dataclasses.replace(cfg_tiny, run_name="lora1", max_epochs=1, batch_size=96), tiny)
+    assert len(seen["groups"]) == 1  # LoRA: một nhóm như cũ
+
+
+def test_epoch_sampler_matches_set_epoch(data_root):
+    """Chỉ số (epoch, i) cho đúng ảnh như set_epoch(epoch) + i: persistent worker không đổi dữ liệu."""
+    from ffd.data.trainset import TrainList
+
+    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    s = T.EpochBatchSampler(len(ds), 32, 0)
+    s.set_epoch(3)
+    assert [list(b) for b in s] == [[(3, i) for i in b] for b in T.epoch_batches(len(ds), 32, 0, 3)]
+    ds.set_epoch(3)
+    for i in (0, 7, len(ds) - 1):
+        a, b = ds[(3, i)], ds[i]
+        assert torch.equal(a["image"], b["image"]) and a["jpeg"] == b["jpeg"]
+    ds.set_epoch(1)
+    assert torch.equal(ds[(3, 7)]["image"], b["image"] if i == 7 else ds[(3, 7)]["image"])
+
+
+def test_persistent_workers_same_result(cfg_tiny, tiny):
+    """num_workers = 1 (worker sống qua 2 epoch) cho cùng train_loss với num_workers = 0."""
+    a = pd.read_csv(run(dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=96), tiny) / "train_log.csv")
+    b = pd.read_csv(run(dataclasses.replace(cfg_tiny, run_name="w1", num_workers=1, max_epochs=2, batch_size=96),
+                        tiny) / "train_log.csv")
+    assert np.allclose(a.train_loss, b.train_loss, rtol=1e-5) and np.allclose(a.val_auc_frame, b.val_auc_frame)

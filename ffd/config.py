@@ -23,6 +23,11 @@ _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # Không băm đường dẫn/worker/tên run (không ảnh hưởng kết quả). grad_checkpointing: không đổi phép toán,
 # chỉ đổi bộ nhớ/tốc độ (16/11).
 _HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "run_name")
+# Khóa thêm ngày 03/12/2026 (chống overfit FF++). Bằng giá trị mặc định thì không vào hash, để config_hash của mọi run
+# train trước đó (không có các khóa này) giữ nguyên.
+NEW_DEFAULTS = {"peft": "lora", "feat_norm": False, "select_metric": "auc"}
+PEFTS = ("lora", "ln")
+SELECT_METRICS = ("auc", "bce")
 
 
 @dataclass(frozen=True)
@@ -32,7 +37,7 @@ class TrainConfig:
     arm: Literal["raw", "raw_rep"] = "raw"
     run_name: str | None = None  # None -> dùng arm
     seed: int = 0
-    # Backbone: đổi bằng config (backbones/<tên>/config.yaml), không sửa code. Xem ffd/backbone.py.
+    # Backbone: đổi bằng config (backbones/<backbone>/<peft>/config.yaml), không sửa code. Xem ffd/backbone.py.
     model_class: str = "CLIPVisionModel"  # class trong transformers
     model_name: str = "openai/clip-vit-base-patch16"
     model_revision: str | None = None
@@ -40,17 +45,23 @@ class TrainConfig:
     lora_alpha: int = 16
     lora_dropout: float = 0.0
     lora_targets: tuple = ("q_proj", "v_proj")
+    # Chống overfit (03/12/2026; nguồn: Yermakov và cs., arXiv 2503.19683, Bảng 4):
+    # peft "lora" = LoRA trên lora_targets (như cũ); "ln" = LN-tuning: chỉ mở LayerNorm của vision encoder
+    # (khóa lora_* bị bỏ qua). feat_norm: chuẩn hóa L2 đặc trưng CLS trước head.
+    peft: str = "lora"
+    feat_norm: bool = False
     image_mean: tuple = (0.48145466, 0.4578275, 0.40821073)  # chuẩn hóa ảnh của backbone (RGB [0, 1]); mặc định CLIP
     image_std: tuple = (0.26862954, 0.26130258, 0.27577711)
     tap_layers: tuple = ()
     head: str = "binary"
     grad_checkpointing: bool = False  # không đổi phép toán, chỉ đổi bộ nhớ/tốc độ; ngoài hash
     batch_size: int = 32
-    lr: float = 1e-4  # theo run thử lr1e-4_p0.5 (16/11); khớp backbones/*/config.yaml
+    lr: float = 1e-4  # theo run thử lr1e-4_p0.5 (16/11); khớp backbones/*/*/config.yaml
     weight_decay: float = 0.01
     warmup_frac: float = 0.05
     max_epochs: int = 15  # ViT-L/v1: best epoch 4–8, dừng ở 8–13 -> cosine 30 epoch không kịp giảm lr (27/11)
     patience: int = 5
+    select_metric: str = "auc"  # chọn best.pt và đếm patience theo "auc" (AUC frame val, như cũ) hoặc "bce" (BCE val)
     p_jpeg: float = 0.5
     jpeg_q: int = 95
     num_workers: int = 8  # ViT-B nhanh hơn ViT-L ~3 lần mỗi bước -> đọc ảnh dễ thành nút cổ chai
@@ -83,6 +94,12 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
         v = getattr(cfg, k)
         if len(v) != 3 or (k == "image_std" and min(v) <= 0):
             raise ValueError(f"{k} phải có 3 giá trị (RGB){', đều > 0' if k == 'image_std' else ''}, nhận {v}")
+    if cfg.peft not in PEFTS:
+        raise ValueError(f"peft phải thuộc {PEFTS}, nhận {cfg.peft!r}")
+    if cfg.select_metric not in SELECT_METRICS:
+        raise ValueError(f"select_metric phải thuộc {SELECT_METRICS}, nhận {cfg.select_metric!r}")
+    if not isinstance(cfg.feat_norm, bool):
+        raise ValueError(f"feat_norm phải là true/false, nhận {cfg.feat_norm!r}")
     if cfg.max_epochs < 1:
         raise ValueError(f"max_epochs phải >= 1, nhận {cfg.max_epochs}")
     return cfg
@@ -93,7 +110,8 @@ def run_name_of(cfg: TrainConfig) -> str:
 
 
 def config_hash(cfg: TrainConfig) -> str:
-    d = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in _HASH_SKIP}
+    d = {k: v for k, v in dataclasses.asdict(cfg).items()
+         if k not in _HASH_SKIP and not (k in NEW_DEFAULTS and v == NEW_DEFAULTS[k])}
     s = json.dumps(d, sort_keys=True, default=str)
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:12]
 

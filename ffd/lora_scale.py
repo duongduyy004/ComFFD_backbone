@@ -71,6 +71,8 @@ def load_model(run: Path, data_root=None, device=None):
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     info = json.loads((run / "run_info.json").read_text(encoding="utf-8"))
     cfg = E._cfg_from_info(info, data_root)
+    if cfg.peft != "lora":
+        raise ValueError(f"lora-scale chỉ áp cho run peft='lora'; run này peft={cfg.peft!r}")
     _check_hash(cfg, info)
     rec = info.get("data_hashes")
     if not rec:

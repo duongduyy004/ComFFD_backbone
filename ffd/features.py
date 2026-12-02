@@ -230,7 +230,7 @@ def extract_features(data_root, feat_root, *, datasets=FEAT_DATASETS, model_name
                      num_workers=4, chunk=4096, device=None, vision_config=None, max_chunks=None, tf32: bool = True,
                      check_against=None) -> Path:
     """Cache CLS cho `datasets`; trả <feat_root>/<commit>. `max_chunks` chỉ để test mô phỏng ngắt.
-    `check_against` (thư mục run, vd backbones/clip_vit_b16/checkpoints/raw): kiểm commit + thứ tự frame TRƯỚC khi forward."""
+    `check_against` (thư mục run, vd backbones/clip_vit_b16/lora/checkpoints/raw): kiểm commit + thứ tự frame TRƯỚC khi forward."""
     datasets = tuple(datasets)
     bad = [d for d in datasets if d not in FEAT_DATASETS]
     if bad or not datasets:
@@ -275,7 +275,7 @@ def main(argv=None) -> int:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--device", default=None)
     ap.add_argument("--check-against", default=None,
-                    help="thư mục run (vd backbones/clip_vit_b16/checkpoints/raw): kiểm commit và thứ tự frame trước khi trích")
+                    help="thư mục run (vd backbones/clip_vit_b16/lora/checkpoints/raw): kiểm commit và thứ tự frame trước khi trích")
     ap.add_argument("--no-tf32", action="store_true", help="tính fp32 thuần trên CUDA (chậm hơn 2-3 lần)")
     a = ap.parse_args(argv)
     cfg = load_train_config(a.config)

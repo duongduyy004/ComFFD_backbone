@@ -1,9 +1,11 @@
-"""Detector = LoraTrunk (backbone theo config) + head. Chỉ LoRA và head là tham số huấn luyện.
+"""Detector = LoraTrunk (backbone theo config) + head. Tham số huấn luyện: LoRA (peft "lora") hoặc LayerNorm
+(peft "ln"), cộng head. `feat_norm`: chuẩn hóa L2 CLS trước head (Yermakov và cs., arXiv 2503.19683, mục 3.5).
 
 Trạng thái: chưa chạy thử.
 """
 from __future__ import annotations
 
+import torch.nn.functional as F
 from torch import nn
 
 from .backbone import LoraTrunk
@@ -17,16 +19,28 @@ class Detector(nn.Module):
         self.trunk = LoraTrunk(cfg.model_name, cfg.lora_r, cfg.lora_alpha, cfg.lora_dropout,
                                cfg.lora_targets, cfg.tap_layers, cfg.grad_checkpointing,
                                vision_config=vision_config, model_revision=cfg.model_revision,
-                               model_class=cfg.model_class, image_mean=cfg.image_mean, image_std=cfg.image_std)
+                               model_class=cfg.model_class, image_mean=cfg.image_mean, image_std=cfg.image_std,
+                               peft=cfg.peft)
         self.head = build_head(cfg.head, self.trunk.dim)  # dim lấy từ hidden_size, không hardcode
-        n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
-        n_lora = sum(p.numel() for n, p in self.named_parameters() if "lora_" in n and p.requires_grad)
-        n_head = sum(p.numel() for p in self.head.parameters() if p.requires_grad)
-        assert n_train == n_lora + n_head, (n_train, n_lora, n_head)
+        self.feat_norm = bool(cfg.feat_norm)
+        ln = {f"trunk.{n}" for n in self.trunk.ln_param_names()}
+        names = {n for n, p in self.named_parameters() if p.requires_grad}
+        other = sorted(n for n in names if not ("lora_" in n or n in ln or n.startswith("head.")))
+        if other:  # chỉ LoRA / LayerNorm (tùy peft) và head được train
+            raise AssertionError(f"tham số train ngoài dự kiến: {other[:5]}")
+        if cfg.peft == "ln" and any("lora_" in n for n in names):
+            raise AssertionError("peft='ln' nhưng còn tham số LoRA")
+
+    def no_decay_names(self) -> set:
+        """Tham số không weight decay: LayerNorm khi LN-tuning (decay kéo gain về 0). LoRA và head giữ như cũ."""
+        return {f"trunk.{n}" for n in self.trunk.ln_param_names()}
 
     def forward(self, x):
         """Dict của head phân loại ("logit")."""
-        return self.head(self.trunk(x))
+        out = self.trunk(x)
+        if self.feat_norm:
+            out = {**out, "cls": F.normalize(out["cls"].float(), dim=-1)}
+        return self.head(out)
 
     def trainable_state_dict(self):
         names = {n for n, p in self.named_parameters() if p.requires_grad}

@@ -89,17 +89,46 @@ def test_file_hash(tmp_path):
 
 
 def test_backbone_folders_valid():
-    """Mỗi backbones/<tên>/ có config.yaml hợp lệ (ckpt_root = thư mục checkpoints của chính nó), README.md, checkpoints/."""
+    """backbones/<backbone>/ có README.md; mỗi backbones/<backbone>/<peft>/ có config.yaml hợp lệ với peft = tên thư mục
+    và ckpt_root = thư mục checkpoints/ của chính nó."""
     root = Path(__file__).resolve().parents[1]
-    dirs = sorted(d for d in (root / "backbones").iterdir() if d.is_dir())
-    assert {d.name for d in dirs} >= {"clip_vit_b16", "clip_vit_l14"}
-    hashes = set()
-    for d in dirs:
-        assert (d / "README.md").is_file() and (d / "checkpoints").is_dir(), d
-        c = load_train_config(d / "config.yaml")
-        assert c.ckpt_root == Path("backbones") / d.name / "checkpoints", d
-        assert c.arm == "raw" and (c.lr, c.p_jpeg, c.max_epochs) == (1e-4, 0.5, 15)
-        hashes.add(config_hash(c))
-    assert len(hashes) == len(dirs)  # backbone khác -> config_hash khác
-    b16 = load_train_config(root / "backbones/clip_vit_b16/config.yaml")
-    assert b16.model_name == "openai/clip-vit-base-patch16" and b16.model_class == "CLIPVisionModel"
+    bbs = sorted(d for d in (root / "backbones").iterdir() if d.is_dir())
+    assert "clip_vit_b16" in {d.name for d in bbs}
+    hashes, n = set(), 0
+    for bb in bbs:
+        assert (bb / "README.md").is_file(), bb
+        fts = sorted(d for d in bb.iterdir() if d.is_dir() and (d / "config.yaml").is_file())
+        assert fts, f"{bb} không có thư mục kiểu fine-tune nào"
+        for d in fts:
+            assert (d / "checkpoints").is_dir(), d
+            c = load_train_config(d / "config.yaml")
+            assert c.peft == d.name, d
+            assert c.ckpt_root == Path("backbones") / bb.name / d.name / "checkpoints", d
+            assert c.arm == "raw" and (c.lr, c.p_jpeg, c.max_epochs) == (1e-4, 0.5, 15)
+            hashes.add(config_hash(c))
+            n += 1
+    assert len(hashes) == n  # cấu hình khác -> config_hash khác
+    lora = load_train_config(root / "backbones/clip_vit_b16/lora/config.yaml")
+    assert lora.model_name == "openai/clip-vit-base-patch16" and lora.model_class == "CLIPVisionModel"
+    assert config_hash(lora) == "5a15b889d0bf"  # trùng run B16 v2: so trực tiếp được
+    ln = load_train_config(root / "backbones/clip_vit_b16/ln/config.yaml")
+    assert (ln.peft, ln.feat_norm, ln.select_metric) == ("ln", True, "bce")
+
+
+def test_new_options_default_keep_old_hash(tmp_path):
+    """Khóa peft/feat_norm/select_metric ở giá trị mặc định không vào hash: run cũ giữ config_hash."""
+    import dataclasses
+    import hashlib
+    import json
+
+    from ffd.config import _HASH_SKIP, NEW_DEFAULTS, config_hash
+
+    c = load_train_config(wr(tmp_path))
+    old = {k: v for k, v in dataclasses.asdict(c).items() if k not in _HASH_SKIP and k not in NEW_DEFAULTS}
+    want = hashlib.sha256(json.dumps(old, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+    assert config_hash(c) == want
+    for kv in ({"peft": "ln"}, {"feat_norm": True}, {"select_metric": "bce"}):
+        assert config_hash(load_train_config(wr(tmp_path), kv)) != want, kv
+    for bad in ({"peft": "full"}, {"select_metric": "acc"}, {"feat_norm": "yes"}):
+        with pytest.raises(ValueError):
+            load_train_config(wr(tmp_path), bad)

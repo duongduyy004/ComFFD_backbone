@@ -1,0 +1,37 @@
+# CLIP ViT-B/16, fine-tune LN-tuning. Chạy mọi lệnh từ thư mục detector/: --config backbones/clip_vit_b16/ln/config.yaml
+# Arm A2 của CompFFD/ke_hoach_chong_overfit_toc_do_2026-12-03.md. Exploratory; chưa chạy thử trên GPU.
+data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
+ckpt_root: backbones/clip_vit_b16/ln/checkpoints # run nằm ở ckpt_root/<run_name>
+
+# ---- backbone (đổi backbone = đổi khối này, không sửa code) ----
+model_class: CLIPVisionModel # class trong transformers
+model_name: openai/clip-vit-base-patch16
+model_revision: 57c216476eefef5ab752ec549e440a49ae4ae5f3 # commit HF (main, sửa lần cuối 04/10/2022), tra từ API HF 27/11
+image_mean: [0.48145466, 0.4578275, 0.40821073] # chuẩn hóa CLIP (RGB, thang [0, 1])
+image_std: [0.26862954, 0.26130258, 0.27577711]
+lora_targets: [q_proj, v_proj] # tên module attention của backbone
+
+# ---- train ----
+arm: raw # raw | raw_rep (raw + mọi rep); `main` tự đặt từng arm. Seam/raw_aug đã bỏ 02/12/2026
+run_name: null # null -> dùng tên arm
+seed: 0
+peft: ln # phải khớp tên thư mục (ln): chỉ mở weight/bias LayerNorm, không weight decay (Yermakov và cs., arXiv 2503.19683)
+lora_r: 16 # không dùng khi peft: ln (vẫn vào hash, giữ như lora)
+lora_alpha: 16
+lora_dropout: 0.0
+feat_norm: true # chuẩn hóa L2 CLS trước head (Bảng 4 của Yermakov: thay đổi có hiệu ứng lớn nhất)
+tap_layers: []
+head: binary
+batch_size: 32
+lr: 1.0e-4 # giữ như lora; chưa chỉnh cho LN-tuning (Yermakov dùng 8e-5, batch 128). Chỉ chỉnh trên FF++ val
+weight_decay: 0.01
+warmup_frac: 0.05
+max_epochs: 15 # v1 (ViT-L) dừng ở epoch 8–13, best 4–8: 15 để cosine thực sự giảm lr
+patience: 3 # early stopping: metric chọn best không cải thiện quá 1e-4 trong 3 epoch liên tiếp
+select_metric: bce # chọn best.pt và đếm patience theo BCE FF++ val (AUC val gần bão hòa, không phân biệt epoch)
+p_jpeg: 0.5 # xác suất nén JPEG lúc train
+jpeg_q: 95 # chất lượng JPEG
+
+# ---- máy (không vào config_hash) ----
+grad_checkpointing: false # tắt: nhanh hơn; ViT-B/16 batch 32 không cần (ViT-L/14 tắt cũng chỉ ~8.8 GB, smoke 16/11)
+num_workers: 4 # theo config trên máy GPU (run B16 v2 dùng 8); xem data_seconds trong train_log.csv để chỉnh

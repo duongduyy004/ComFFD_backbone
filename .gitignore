@@ -7,6 +7,8 @@ ffd.egg-info/
 /checkpoints/
 /config.yaml
 /features/
-# checkpoint của từng backbone: giữ thư mục (.gitkeep), bỏ nội dung
+# checkpoint của từng backbone/kiểu fine-tune: giữ thư mục (.gitkeep), bỏ nội dung
 backbones/*/checkpoints/*
 !backbones/*/checkpoints/.gitkeep
+backbones/*/*/checkpoints/*
+!backbones/*/*/checkpoints/.gitkeep
