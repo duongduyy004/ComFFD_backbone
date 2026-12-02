@@ -34,6 +34,35 @@ GRID = (0.25, 0.5, 0.75, 1.0)
 TOL = 0.005  # AUC video val được phép giảm so với alpha=1
 
 
+# Khóa thêm vào TrainConfig sau khi các run v2 cũ (vd clip_v2) đã train: run_info cũ không có, nên hash cũ không chứa.
+_LATE_FIELDS = ("model_class", "image_mean", "image_std")
+
+
+def _check_hash(cfg, info: dict) -> None:
+    """config_hash(cfg) phải bằng run_info. Run cũ thiếu khóa trong _LATE_FIELDS: băm lại chỉ trên khóa có trong
+    run_info, và chỉ chấp nhận khi các khóa thiếu đang ở giá trị mặc định (tức model dựng lại giống lúc train)."""
+    import dataclasses
+    import hashlib
+
+    from .config import _HASH_SKIP, TrainConfig
+
+    want = info.get("config_hash")
+    if config_hash(cfg) == want:
+        return
+    have = set(info["config"])
+    missing = {f.name for f in dataclasses.fields(TrainConfig)} - have
+    if not missing or not missing <= set(_LATE_FIELDS):
+        raise ValueError(f"config_hash dựng lại khác run_info (khóa thiếu: {sorted(missing)})")
+    defaults = {f.name: f.default for f in dataclasses.fields(TrainConfig)}
+    off = [k for k in missing if getattr(cfg, k) != defaults[k]]
+    if off:
+        raise ValueError(f"run cũ thiếu {off} nhưng cfg không ở giá trị mặc định")
+    d = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in _HASH_SKIP and k in have}
+    if hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12] != want:
+        raise ValueError("config_hash dựng lại khác run_info (kể cả khi bỏ khóa thêm sau)")
+    print(f"[lora-scale] run cũ không có {sorted(missing)}: hash khớp trên khóa cũ, dùng mặc định cho khóa thiếu")
+
+
 def load_model(run: Path, data_root=None, device=None):
     """Dựng Detector + nạp best.pt, kiểm hash như evaluate_run. Trả (model, cfg)."""
     for n in ("done.flag", "best.pt", "run_info.json"):
@@ -42,8 +71,7 @@ def load_model(run: Path, data_root=None, device=None):
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     info = json.loads((run / "run_info.json").read_text(encoding="utf-8"))
     cfg = E._cfg_from_info(info, data_root)
-    if config_hash(cfg) != info.get("config_hash"):
-        raise ValueError("config_hash dựng lại khác run_info")
+    _check_hash(cfg, info)
     rec = info.get("data_hashes")
     if not rec:
         raise ValueError("run_info thiếu data_hashes")
