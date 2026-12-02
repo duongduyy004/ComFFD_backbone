@@ -1,4 +1,4 @@
-"""CLI: python -m ffd.cli {main,train,eval,smoke,diagnose}.
+"""CLI: python -m ffd.cli {main,train,eval,smoke,diagnose,lora-scale}.
 
 Thứ tự dùng: smoke -> main (3 arm raw, raw_aug, raw_rep; lr, p_jpeg lấy từ config).
 Import nặng (torch, model) để trễ trong từng lệnh, nên lỗi tham số thất bại nhanh.
@@ -102,6 +102,17 @@ def _cmd_diagnose(a):
         raise SystemExit(f"Lỗi diagnose: {e}") from e
 
 
+def _cmd_lora_scale(a):
+    from pathlib import Path
+
+    from . import lora_scale
+
+    try:
+        getattr(lora_scale, a.stage)(Path(a.run), data_root=a.data_root, batch_size=a.batch_size)
+    except ValueError as e:
+        raise SystemExit(f"Lỗi lora-scale: {e}") from e
+
+
 def _cmd_smoke(a):
     import json
 
@@ -146,6 +157,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="danh sách cách nhau bởi dấu phẩy (val,ffpp_test,celebdf); run pilot cũ chỉ được val")
     e.add_argument("--force", action="store_true", help="ghi đè result.json đã có")
     e.set_defaults(fn=_cmd_eval)
+
+    ls = sp.add_parser("lora-scale", parents=[common],
+                       help="thu nhỏ LoRA lúc inference: select (chỉ FF++ val, chọn alpha) rồi final (test + Celeb-DF)")
+    ls.add_argument("stage", choices=["select", "final"])
+    ls.add_argument("--run", required=True)
+    ls.add_argument("--data-root", default=None)
+    ls.add_argument("--batch-size", type=int, default=32)
+    ls.set_defaults(fn=_cmd_lora_scale)
 
     g = sp.add_parser("diagnose", parents=[common], help="chẩn đoán raw_aug so với raw -> <ckpt_root>/diagnose/")
     g.add_argument("--ckpt-root", required=True)
