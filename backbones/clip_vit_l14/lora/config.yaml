@@ -1,0 +1,37 @@
+# CLIP ViT-L/14, fine-tune LoRA. Chạy mọi lệnh từ thư mục detector/: --config backbones/clip_vit_l14/lora/config.yaml
+# Copy từ clip_vit_b16/lora, chỉ đổi khối backbone và ckpt_root. Chưa chạy thử trên GPU.
+data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
+ckpt_root: backbones/clip_vit_l14/lora/checkpoints # run nằm ở ckpt_root/<run_name>
+
+# ---- backbone (đổi backbone = đổi khối này, không sửa code) ----
+model_class: CLIPVisionModel # class trong transformers
+model_name: openai/clip-vit-large-patch14
+model_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41 # commit HF (main, sửa lần cuối 15/09/2023), tra từ API HF 05/12/2026
+image_mean: [0.48145466, 0.4578275, 0.40821073] # chuẩn hóa CLIP (RGB, thang [0, 1])
+image_std: [0.26862954, 0.26130258, 0.27577711]
+lora_targets: [q_proj, v_proj] # tên module attention của backbone
+
+# ---- train ----
+arm: raw # raw | raw_rep (raw + mọi rep); dùng --set arm=raw_rep để chỉ chạy arm raw_rep
+run_name: null # null -> dùng tên arm
+seed: 0
+peft: lora # phải khớp tên thư mục (lora)
+lora_r: 16
+lora_alpha: 16
+lora_dropout: 0.0
+feat_norm: false # true: chuẩn hóa L2 CLS trước head
+tap_layers: []
+head: binary
+batch_size: 32
+lr: 1.0e-4 # theo run thử lr1e-4_p0.5 trên ViT-L: AUC frame val 0.9954 sau 3 epoch (16/11)
+weight_decay: 0.01
+warmup_frac: 0.05
+max_epochs: 15 # v1 (ViT-L) dừng ở epoch 8–13, best 4–8
+patience: 3 # early stopping theo select_metric, ngưỡng 1e-4
+select_metric: auc # auc | bce: metric FF++ val chọn best.pt
+p_jpeg: 0.5 # xác suất nén JPEG lúc train
+jpeg_q: 95 # chất lượng JPEG
+
+# ---- máy (không vào config_hash) ----
+grad_checkpointing: false # ViT-L/14 batch 32 tắt checkpointing ~8.8 GB (smoke 16/11); bật nếu OOM
+num_workers: 4 # ViT-L chậm hơn ViT-B ~3 lần/bước nên 4 worker thường đủ
