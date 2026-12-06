@@ -132,3 +132,34 @@ def test_new_options_default_keep_old_hash(tmp_path):
     for bad in ({"peft": "full"}, {"select_metric": "acc"}, {"feat_norm": "yes"}):
         with pytest.raises(ValueError):
             load_train_config(wr(tmp_path), bad)
+
+
+ARM_KEYS = {"sampler": "epoch", "rep_label": 1.0, "strong_aug": False, "aug_manifest": "manifest_aug",
+            "mask_loss": False, "lambda_seg": 0.3, "lr_ln": 2e-5, "p_stress": 0.0, "stress_k": 0.35}
+
+
+def test_new_keys_default_do_not_change_hash(tmp_path):
+    """Khóa arm 1-4 ở giá trị mặc định không đổi config_hash; config L14 hiện có giữ hash đã ghi (06/12/2026)."""
+    a = load_train_config(wr(tmp_path))
+    b = load_train_config(wr(tmp_path), dict(ARM_KEYS))
+    assert config_hash(a) == config_hash(b)
+    root = Path(__file__).resolve().parents[1]
+    assert config_hash(load_train_config(root / "backbones/clip_vit_l14/lora/config.yaml")) == "b28cbdfdc1f8"
+
+
+def test_new_key_changes_hash(tmp_path):
+    base = config_hash(load_train_config(wr(tmp_path)))
+    for kv in ({"sampler": "balanced"}, {"rep_label": 0.9}, {"strong_aug": True}, {"mask_loss": True},
+               {"aug_manifest": "manifest_aug_blend"}, {"lambda_seg": 0.5}, {"lr_ln": 1e-5}, {"p_stress": 0.5},
+               {"stress_k": 0.5}, {"peft": "lora+ln"}):
+        assert config_hash(load_train_config(wr(tmp_path), kv)) != base, kv
+
+
+def test_invalid_values_rejected(tmp_path):
+    bad = ({"sampler": "x"}, {"rep_label": 1.5}, {"rep_label": 0.0}, {"p_stress": 1.2}, {"p_stress": -0.1},
+           {"stress_k": 0}, {"stress_k": 1}, {"aug_manifest": "x"}, {"mask_loss": 1}, {"strong_aug": 1},
+           {"strong_aug": "yes"}, {"lambda_seg": -1}, {"lr_ln": 0})
+    for kv in bad:
+        with pytest.raises(ValueError):
+            load_train_config(wr(tmp_path), kv)
+    assert load_train_config(wr(tmp_path), {"peft": "lora+ln"}).peft == "lora+ln"

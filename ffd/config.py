@@ -27,8 +27,13 @@ _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 _HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "run_name")
 # Khóa thêm ngày 03/12/2026 (chống overfit FF++). Bằng giá trị mặc định thì không vào hash, để config_hash của mọi run
 # train trước đó (không có các khóa này) giữ nguyên.
-NEW_DEFAULTS = {"peft": "lora", "feat_norm": False, "select_metric": "auc"}
-PEFTS = ("lora", "ln")
+# Khóa arm 1-4 (06/12/2026, CompFFD/ablation_arms_design.md) cũng theo quy tắc này.
+NEW_DEFAULTS = {"peft": "lora", "feat_norm": False, "select_metric": "auc",
+                "sampler": "epoch", "rep_label": 1.0, "strong_aug": False, "aug_manifest": "manifest_aug",
+                "mask_loss": False, "lambda_seg": 0.3, "lr_ln": 2e-5, "p_stress": 0.0, "stress_k": 0.35}
+PEFTS = ("lora", "ln", "lora+ln")
+SAMPLERS = ("epoch", "balanced")
+AUG_MANIFESTS = ("manifest_aug", "manifest_aug_blend")
 SELECT_METRICS = ("auc", "bce")
 
 
@@ -66,6 +71,17 @@ class TrainConfig:
     select_metric: str = "auc"  # chọn best.pt và đếm patience theo "auc" (AUC frame val, như cũ) hoặc "bce" (BCE val)
     p_jpeg: float = 0.5
     jpeg_q: int = 95
+    # Arm 1-4 (06/12/2026): sampler cân bằng 16/8/8, nhãn mềm rep, StrongAug, manifest rep_blend, đầu mask patch,
+    # LoRA+LN (lr_ln riêng), Selective Patch Stress. Mặc định = hành vi Arm 0.
+    sampler: str = "epoch"  # "epoch" | "balanced"
+    rep_label: float = 1.0
+    strong_aug: bool = False
+    aug_manifest: str = "manifest_aug"  # "manifest_aug" | "manifest_aug_blend"
+    mask_loss: bool = False
+    lambda_seg: float = 0.3
+    lr_ln: float = 2e-5
+    p_stress: float = 0.0
+    stress_k: float = 0.35
     num_workers: int = 8  # ViT-B nhanh hơn ViT-L ~3 lần mỗi bước -> đọc ảnh dễ thành nút cổ chai
 
 
@@ -102,6 +118,23 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
         raise ValueError(f"select_metric phải thuộc {SELECT_METRICS}, nhận {cfg.select_metric!r}")
     if not isinstance(cfg.feat_norm, bool):
         raise ValueError(f"feat_norm phải là true/false, nhận {cfg.feat_norm!r}")
+    if cfg.sampler not in SAMPLERS:
+        raise ValueError(f"sampler phải thuộc {SAMPLERS}, nhận {cfg.sampler!r}")
+    if cfg.aug_manifest not in AUG_MANIFESTS:
+        raise ValueError(f"aug_manifest phải thuộc {AUG_MANIFESTS}, nhận {cfg.aug_manifest!r}")
+    for k in ("strong_aug", "mask_loss"):
+        if type(getattr(cfg, k)) is not bool:
+            raise ValueError(f"{k} phải là true/false, nhận {getattr(cfg, k)!r}")
+    if not 0.0 < cfg.rep_label <= 1.0:
+        raise ValueError(f"rep_label phải nằm trong (0, 1], nhận {cfg.rep_label}")
+    if not 0.0 <= cfg.p_stress <= 1.0:
+        raise ValueError(f"p_stress phải nằm trong [0, 1], nhận {cfg.p_stress}")
+    if not 0.0 < cfg.stress_k < 1.0:
+        raise ValueError(f"stress_k phải nằm trong (0, 1), nhận {cfg.stress_k}")
+    if cfg.lambda_seg < 0:
+        raise ValueError(f"lambda_seg phải >= 0, nhận {cfg.lambda_seg}")
+    if cfg.lr_ln <= 0:
+        raise ValueError(f"lr_ln phải > 0, nhận {cfg.lr_ln}")
     if cfg.max_epochs < 1:
         raise ValueError(f"max_epochs phải >= 1, nhận {cfg.max_epochs}")
     return cfg
