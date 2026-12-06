@@ -22,10 +22,11 @@ from .transforms import train_transform
 
 
 class TrainList(Dataset):
-    """items: path, label, source ∈ {raw, rep}, video_id. Phần tử i -> {image, label, source, jpeg}.
+    """items: path, label, source ∈ {raw, rep}, video_id. Phần tử i -> {image, label, source, jpeg, target, weight}.
     `aug_stats`: số rep đã dùng (arm lọc thêm tau_m, số rep trước/sau lọc); rỗng ở arm raw."""
 
-    def __init__(self, data_root, arm: str, seed: int, p_jpeg: float, jpeg_q: int):
+    def __init__(self, data_root, arm: str, seed: int, p_jpeg: float, jpeg_q: int, rep_label: float = 1.0,
+                 strong_aug: bool = False):
         if arm not in ARMS:
             raise ValueError(f"arm phải thuộc {ARMS}, nhận {arm!r}")
         allow_read("train", "ffpp_train")
@@ -49,6 +50,12 @@ class TrainList(Dataset):
         self.items = pd.concat(parts, ignore_index=True)
         self.arm = arm
         self.seed, self.p_jpeg, self.jpeg_q, self.epoch = seed, p_jpeg, jpeg_q, 0
+        self.rep_label, self.strong_aug = float(rep_label), bool(strong_aug)
+        # nhãn huấn luyện (mềm) và trọng số mẫu; `label` giữ nhãn cứng để log/metric
+        self._target = np.where(self.items.source.to_numpy(str) == "rep", self.rep_label,
+                                self.items.label.to_numpy(float))
+        self._weight = np.ones(len(self.items))
+        self.weighted = bool((self._weight != 1.0).any())
         self._paths = list(self.items.path)
 
     def set_epoch(self, e: int) -> None:
@@ -70,6 +77,8 @@ class TrainList(Dataset):
             epoch, i = self.epoch, key
         parts = (str(self.seed), str(epoch), str(i)) + ((str(occ),) if occ else ())
         rng = np.random.default_rng(io_utils.item_seed(*parts))
-        x, jpg, _ = train_transform(io_utils.read_image(self._paths[i]), rng, self.p_jpeg, self.jpeg_q)
+        x, jpg, _ = train_transform(io_utils.read_image(self._paths[i]), rng, self.p_jpeg, self.jpeg_q,
+                                    strong=self.strong_aug)
         row = self.items.iloc[i]
-        return {"image": x, "label": float(row.label), "source": str(row.source), "jpeg": jpg}
+        return {"image": x, "label": float(row.label), "source": str(row.source), "jpeg": jpg,
+                "target": float(self._target[i]), "weight": float(self._weight[i])}

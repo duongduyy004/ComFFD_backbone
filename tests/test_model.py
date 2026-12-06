@@ -247,3 +247,24 @@ def test_trainable_roundtrip_ln(tiny):
     assert not torch.allclose(d1(x)["logit"], d2(x)["logit"])
     d2.load_trainable(d1.trainable_state_dict())
     assert torch.allclose(d1(x)["logit"], d2(x)["logit"])
+
+
+def test_head_loss_weighted_matches_manual():
+    import torch.nn.functional as F
+
+    h = build_head("binary", 8)
+    logit = torch.tensor([0.3, -1.2, 2.0, 0.1])
+    y = torch.tensor([0.0, 0.9, 1.0, 0.85])  # nhãn mềm
+    w = torch.tensor([1.0, 0.5, 0.0, 2.0])
+    loss, logs = h.loss({"logit": logit}, {"L0": y, "W": w})
+    bce = F.binary_cross_entropy_with_logits(logit, y, reduction="none")
+    assert torch.allclose(loss, (w * bce).sum() / w.sum()) and isinstance(logs["bce"], float)
+
+
+def test_head_loss_without_w_unchanged():
+    import torch.nn.functional as F
+
+    h = build_head("binary", 8)
+    logit, y = torch.tensor([0.3, -1.2, 2.0]), torch.tensor([0.0, 1.0, 1.0])
+    loss, _ = h.loss({"logit": logit}, {"L0": y})
+    assert torch.equal(loss, F.binary_cross_entropy_with_logits(logit, y))

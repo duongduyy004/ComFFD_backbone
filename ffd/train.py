@@ -331,7 +331,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             raise ValueError(f"model_commit khác run cũ ({info.get('model_commit')} != {commit}); không resume")
         check_arm_constants(cfg.arm, info, "không resume")
 
-    ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q)  # tự gọi allow_read train/aug
+    ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q, cfg.rep_label, cfg.strong_aug)  # tự gọi allow_read train/aug
     if not resume:  # ghi sau khi dựng model (commit HF đã resolve) và TrainList (aug_stats)
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
                  "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
@@ -401,9 +401,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         for bi, batch in enumerate(pb):
             data_s += time.perf_counter() - t_ready
             x = batch["image"].to(device, non_blocking=True)
-            y = batch["label"].to(device=device, dtype=torch.float32, non_blocking=True)
+            tg = {"L0": batch["target"].to(device=device, dtype=torch.float32, non_blocking=True)}
+            if ds.weighted:  # chỉ khi có trọng số khác 1: run Arm 0 giữ nguyên phép tính cũ từng bit
+                tg["W"] = batch["weight"].to(device=device, dtype=torch.float32, non_blocking=True)
             with _autocast(device):
-                loss, _ = model.head.loss(model(x), {"L0": y})
+                loss, _ = model.head.loss(model(x), tg)
             if not torch.isfinite(loss):
                 err = {"epoch": epoch, "step": step + 1, "loss": float(loss.detach()),
                        "video_ids": sorted(set(vids[batches[bi]].tolist()))}

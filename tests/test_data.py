@@ -153,7 +153,7 @@ def test_arm_items_and_stats(data_root):
     aug = TrainList(data_root, "raw_rep", 0, 0.5, 95)
     assert aug.aug_stats == {"n_rep": int((aug.items.source == "rep").sum())} and aug.aug_stats["n_rep"] > 0
     for t in (raw, aug):
-        assert set(t[0]) == set(t[len(t) - 1]) == {"image", "label", "source", "jpeg"}
+        assert set(t[0]) == set(t[len(t) - 1]) == {"image", "label", "source", "jpeg", "target", "weight"}
 
 
 def test_legacy_seam_rows_never_used(data_root, tmp_path):
@@ -223,3 +223,52 @@ def test_trainlist_raw_rep_filt(data_root):
     assert int((filt.items.source == "raw").sum()) == n_raw  # raw giữ nguyên
     assert 0 < filt.aug_stats["n_rep"] < full.aug_stats["n_rep"] and set(filt.items.source) == {"raw", "rep"}
     assert filt.aug_stats["n_rep_before"] == full.aug_stats["n_rep"]
+
+
+# ---- Arm 1: StrongAug, nhãn mềm rep (06/12/2026) ----
+def _noisy(seed=0, hw=(224, 224)):
+    return np.random.default_rng(seed).integers(0, 256, size=(*hw, 3), dtype=np.uint8)
+
+
+def test_strong_aug_deterministic_and_shape():
+    from ffd.data.transforms import strong_aug
+
+    img = _noisy()
+    a = strong_aug(img, np.random.default_rng(3), p=1.0)
+    b = strong_aug(img, np.random.default_rng(3), p=1.0)
+    assert a.shape == img.shape and a.dtype == np.uint8 and np.array_equal(a, b)
+    assert not np.array_equal(a, img)
+    assert np.array_equal(strong_aug(img, np.random.default_rng(3), p=0.0), img)
+    outs = {strong_aug(img, np.random.default_rng(s), p=0.5).tobytes() for s in range(8)}
+    assert len(outs) > 1  # tham số đổi theo rng
+
+
+def test_strong_aug_off_keeps_old_images_bitexact(data_root):
+    """strong_aug=False (mặc định): ảnh y như trước thay đổi (to_size, JPEG p_jpeg, lật) với đúng chuỗi rng cũ."""
+    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    for i in (0, 5, 40, len(ds) - 1):
+        rng = np.random.default_rng(io_utils.item_seed("0", "0", str(i)))
+        img = to_size(io_utils.read_image(ds._paths[i]))
+        if rng.random() < 0.5:
+            img = io_utils.jpeg(img, 95)
+        if rng.random() < 0.5:
+            img = img[:, ::-1]
+        want = torch.from_numpy(np.ascontiguousarray(img[:, :, ::-1])).permute(2, 0, 1).float() / 255.0
+        assert torch.equal(ds[i]["image"], want), i
+
+
+def test_strong_aug_skips_legacy_jpeg_and_changes_images(data_root):
+    a = TrainList(data_root, "raw", 0, 1.0, 95)
+    b = TrainList(data_root, "raw", 0, 1.0, 95, strong_aug=True)
+    assert a[0]["jpeg"] is True and b[0]["jpeg"] is False  # p_jpeg cũ bỏ qua khi StrongAug đã gồm JPEG
+    assert any(not torch.equal(a[i]["image"], b[i]["image"]) for i in range(8))
+
+
+def test_trainlist_targets(data_root):
+    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95, rep_label=0.9)
+    it = ds.items
+    for i in (int(it.index[it.source == "rep"][0]), int(it.index[(it.source == "raw") & (it.label == 1)][0]),
+              int(it.index[it.label == 0][0])):
+        r = ds[i]
+        want = 0.9 if it.source[i] == "rep" else float(it.label[i])
+        assert r["target"] == want and r["weight"] == 1.0 and r["label"] == float(it.label[i])
