@@ -445,7 +445,7 @@ def _opt_groups(tiny, **kw):
 
     kw = {"lora_r": 4, "lora_alpha": 8, "data_root": "x", **kw}
     m = Detector(TrainConfig(**kw), vision_config=tiny["vision_config"])
-    return m, T.build_param_opt_groups(m, TrainConfig(**kw))
+    return m, T.build_param_groups(m, TrainConfig(**kw))
 
 
 def test_lora_ln_optimizer_groups_lrs(tiny):
