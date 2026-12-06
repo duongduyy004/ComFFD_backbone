@@ -1,4 +1,4 @@
-"""CLI: python -m ffd.cli {main,train,eval,smoke,diagnose,lora-scale}.
+"""CLI: python -m ffd.cli {main,train,eval,calib,smoke,diagnose,lora-scale}.
 
 Thứ tự dùng: smoke -> main (2 arm raw, raw_rep; lr, p_jpeg lấy từ config).
 Import nặng (torch, model) để trễ trong từng lệnh, nên lỗi tham số thất bại nhanh.
@@ -92,6 +92,17 @@ def _cmd_eval(a):
         raise SystemExit(f"Lỗi eval: {e}") from e
 
 
+def _cmd_calib(a):
+    from pathlib import Path
+
+    from . import calib
+
+    try:
+        print(calib.calibrate_run(Path(a.run)))
+    except (ValueError, FileNotFoundError) as e:
+        raise SystemExit(f"Lỗi calib: {e}") from e
+
+
 def _cmd_diagnose(a):
     from .diagnose import diagnose
 
@@ -157,6 +168,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="danh sách cách nhau bởi dấu phẩy (val,ffpp_test,celebdf); run pilot cũ chỉ được val")
     e.add_argument("--force", action="store_true", help="ghi đè result.json đã có")
     e.set_defaults(fn=_cmd_eval)
+
+    ca = sp.add_parser("calib", parents=[common],
+                       help="Arm 5: fit T, tau (Youden) CHỈ trên scores_val rồi áp cho test/Celeb-DF + top-k video "
+                            "-> result_calib.json (không cần GPU)")
+    ca.add_argument("--run", required=True)
+    ca.set_defaults(fn=_cmd_calib)
 
     ls = sp.add_parser("lora-scale", parents=[common],
                        help="thu nhỏ LoRA lúc inference: select (chỉ FF++ val, chọn alpha) rồi final (test + Celeb-DF)")
