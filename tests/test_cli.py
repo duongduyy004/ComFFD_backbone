@@ -111,3 +111,48 @@ def test_eval_pilot_run_only_val(tmp_path):
         assert r.returncode != 0 and "pilot" in r.stderr and "Traceback" not in r.stderr
     r = run_cli(["eval", "--run", str(run), "--datasets", "bogus"])
     assert r.returncode != 0 and "bogus" in r.stderr
+
+
+# ---- Arm 1-5: YAML và lệnh chạy (06/12/2026) ----
+ARM_YAMLS = ["arm1_rep_filt_bal", "arm2_rep_filt_blend", "arm3_rep_filt_mask", "arm4_rep_filt_stress"]
+INTRODUCES = {  # khóa mỗi arm được phép đổi so với arm liền trước (ngoài run_name) và khóa bắt buộc phải đổi
+    "arm1_rep_filt_bal": ({"arm", "sampler", "rep_label", "strong_aug"}, {"sampler", "rep_label", "strong_aug"}),
+    "arm2_rep_filt_blend": ({"aug_manifest"}, {"aug_manifest"}),
+    "arm3_rep_filt_mask": ({"mask_loss", "lambda_seg"}, {"mask_loss"}),
+    "arm4_rep_filt_stress": ({"peft", "lr_ln", "p_stress", "stress_k"}, {"peft", "p_stress"}),
+}
+
+
+def _arm_cfgs():
+    import dataclasses
+    from pathlib import Path
+
+    from ffd.config import load_train_config
+
+    root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
+    arm0 = load_train_config(root / "config.yaml", {"arm": "raw_rep_filt"})  # Arm 0 = config L14 + arm raw_rep_filt
+    return root, [arm0] + [load_train_config(root / f"{n}.yaml") for n in ARM_YAMLS], dataclasses
+
+
+def test_all_arm_yamls_load_and_chain():
+    from ffd.config import config_hash
+
+    _, cfgs, dc = _arm_cfgs()
+    for prev, cur, name in zip(cfgs, cfgs[1:], ARM_YAMLS):
+        a, b = dc.asdict(prev), dc.asdict(cur)
+        diff = {k for k in b if a[k] != b[k]} - {"run_name"}
+        allowed, required = INTRODUCES[name]
+        assert required <= diff <= allowed, (name, sorted(diff))
+        assert cur.run_name == name and cur.arm == "raw_rep_filt"
+    assert len({config_hash(c) for c in cfgs}) == len(cfgs)  # Arm 0-4 có hash khác nhau
+
+
+def test_readme_lists_arm_commands():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    for n in ARM_YAMLS:
+        assert f"backbones/clip_vit_l14/lora/{n}.yaml" in text, n
+    for s in ("ffd.cli eval --run", "ffd.cli calib --run", "build_rep_blend.py", "--check", "--write"):
+        assert s in text, s
+    assert text.index("--check") < text.index("--write")  # đúng thứ tự: kiểm, dry-run, rồi ghi

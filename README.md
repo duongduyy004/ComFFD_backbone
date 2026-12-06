@@ -286,3 +286,35 @@ Lưu ý: CI của ΔFPR@TPR95 rất rộng.
 
 Chống leakage: `lr` chọn từ run thử trên FF++ val, epoch tốt nhất chỉ chọn trên FF++ val; FF++ test và Celeb-DF
 chỉ được đọc khi eval `best.pt`. **Không chỉnh gì sau khi xem test.**
+
+## Ablation Arm 1–5 (06/12/2026, exploratory, chưa chạy thử trên GPU)
+
+Thiết kế: `../ablation_arms_design.md`. Arm 0 = `raw_rep_filt` (config L14 + `--set arm=raw_rep_filt`). Arm 1–4 cộng dồn
+(YAML sau kế thừa khóa của YAML trước), mỗi arm một YAML trong `backbones/clip_vit_l14/lora/`; Arm 5 là hậu xử lý, không train.
+
+| Arm | YAML | Khóa mới so với arm trước |
+|---|---|---|
+| 1 | `backbones/clip_vit_l14/lora/arm1_rep_filt_bal.yaml` | `sampler: balanced` (batch 16/8/8, độ dài epoch = Arm 0), `rep_label: 0.9`, `strong_aug: true` |
+| 2 | `backbones/clip_vit_l14/lora/arm2_rep_filt_blend.yaml` | `aug_manifest: manifest_aug_blend` (rep dựng lại bằng `preprocessing/build_rep_blend.py`) |
+| 3 | `backbones/clip_vit_l14/lora/arm3_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ ở inference) |
+| 4 | `backbones/clip_vit_l14/lora/arm4_rep_filt_stress.yaml` | `peft: lora+ln`, `lr_ln: 2e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
+| 5 | (không có YAML) | `calib`: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
+
+Thứ tự trước Arm 2 (trong `preprocessing/`, venv preprocessing; `<out_root>` = `data_root` của config):
+
+```powershell
+python build_rep_blend.py <out_root> --check          # kiểm giả thiết nguồn fake (lệch >= 3 mức xám thì dừng)
+python build_rep_blend.py <out_root>                  # dry-run: chỉ đếm, không ghi
+python build_rep_blend.py <out_root> --write          # ghi ffpp/aug_blend/, manifest_aug_blend.parquet, rep_blend_report.json
+```
+
+Mỗi arm 1–4 (trong `detector/`; N = 1..4, tên file như bảng trên):
+
+```powershell
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/armN_*.yaml
+python -m ffd.cli eval --run backbones/clip_vit_l14/lora/checkpoints/<run_name>
+python -m ffd.cli calib --run backbones/clip_vit_l14/lora/checkpoints/<run_name>   # Arm 5, không cần GPU
+```
+
+`calib` cần `scores_val.parquet` (eval mặc định chấm cả val) và ghi `result_calib.json`; Celeb-DF và FF++ test chỉ được áp
+dụng T, τ*, không bao giờ dùng để fit. Kết quả của mọi arm là **exploratory** (1 seed, không prereg).
