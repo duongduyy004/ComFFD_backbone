@@ -335,3 +335,16 @@ def test_mask_head_not_in_eval_forward(tiny):
     names = [n for n, p in d.named_parameters() if p.requires_grad]
     assert any(n.startswith("mask_head.") for n in names)
     assert all("lora_" in n or n.startswith(("head.", "mask_head.")) for n in names)
+
+
+# ---- Arm 4a: LoRA + LayerNorm (06/12/2026) ----
+def test_lora_ln_trainables_are_lora_plus_ln_plus_head(tiny):
+    d = Detector(cfg(peft="lora+ln"), vision_config=tiny["vision_config"])
+    ln = {f"trunk.{n}" for n in d.trunk.ln_param_names()}
+    names = {n for n, p in d.named_parameters() if p.requires_grad}
+    all_ln = {f"trunk.{mn}.{pn}" for mn, m in d.trunk.named_modules() if isinstance(m, torch.nn.LayerNorm)
+              for pn, _ in m.named_parameters()}
+    assert ln == all_ln and len(ln) > 0  # mọi LayerNorm (tên còn đúng sau khi peft bọc)
+    assert names == {n for n in names if "lora_" in n or n in ln or n.startswith("head.")}
+    assert any("lora_" in n for n in names) and ln <= names and any(n.startswith("head.") for n in names)
+    assert not Detector(cfg(peft="lora"), vision_config=tiny["vision_config"]).trunk.ln_param_names()

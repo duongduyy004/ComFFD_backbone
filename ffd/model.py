@@ -33,6 +33,8 @@ class Detector(nn.Module):
             raise AssertionError(f"tham số train ngoài dự kiến: {other[:5]}")
         if cfg.peft == "ln" and any("lora_" in n for n in names):
             raise AssertionError("peft='ln' nhưng còn tham số LoRA")
+        if cfg.peft == "lora+ln" and not (any("lora_" in n for n in names) and ln <= names and ln):
+            raise AssertionError("peft='lora+ln' phải train cả LoRA lẫn LayerNorm")
 
     def no_decay_names(self) -> set:
         """Tham số không weight decay: LayerNorm khi LN-tuning (decay kéo gain về 0). LoRA và head giữ như cũ."""

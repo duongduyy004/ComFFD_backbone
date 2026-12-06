@@ -307,6 +307,28 @@ def _reconcile_best(path: Path, best, best_state) -> None:
         _atomic_save({"trainable": best_state, **best}, path)
 
 
+def build_param_groups(model, cfg: TrainConfig) -> list[dict]:
+    """Nhóm tham số cho AdamW. peft "lora": một nhóm như cũ; "ln": nhóm thứ hai LayerNorm không weight decay (như cũ,
+    state_dict optimizer của run cũ vẫn nạp được). "lora+ln" (Arm 4): [LoRA + head + mask_head, lr, wd] +
+    [bias của chúng, lr, wd 0] + [LayerNorm, lr_ln, wd 0]. Số tham số mọi nhóm phải bằng số tham số requires_grad
+    (mask_head không được rơi khỏi optimizer)."""
+    named = [(k, p) for k, p in model.named_parameters() if p.requires_grad]
+    nd = model.no_decay_names()
+    if cfg.peft == "lora+ln":
+        rest = [p for k, p in named if k not in nd]
+        groups = [{"params": [p for p in rest if p.ndim > 1], "weight_decay": cfg.weight_decay, "lr": cfg.lr},
+                  {"params": [p for p in rest if p.ndim <= 1], "weight_decay": 0.0, "lr": cfg.lr},
+                  {"params": [p for k, p in named if k in nd], "weight_decay": 0.0, "lr": cfg.lr_ln}]
+    else:
+        groups = [{"params": [p for k, p in named if k not in nd], "weight_decay": cfg.weight_decay}]
+        if nd:  # chỉ peft "ln": LoRA giữ đúng một nhóm như cũ
+            groups.append({"params": [p for k, p in named if k in nd], "weight_decay": 0.0})
+    n_group, n_train = sum(p.numel() for g in groups for p in g["params"]), sum(p.numel() for _, p in named)
+    if n_group != n_train:
+        raise AssertionError(f"nhóm tham số có {n_group} phần tử, requires_grad có {n_train}")
+    return groups
+
+
 # ---------------------------------------------------------------- train
 def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision_config=None,
           allow_cpu: bool = False, device=None) -> Path:
@@ -361,12 +383,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     per_epoch = len(sampler)
     total = cfg.max_epochs * per_epoch
 
-    named = [(k, p) for k, p in model.named_parameters() if p.requires_grad]
-    params = [p for _, p in named]
-    nd = model.no_decay_names()
-    groups = [{"params": [p for k, p in named if k not in nd], "weight_decay": cfg.weight_decay}]
-    if nd:  # chỉ peft "ln": LoRA giữ đúng một nhóm như cũ (state_dict optimizer của run cũ vẫn resume được)
-        groups.append({"params": [p for k, p in named if k in nd], "weight_decay": 0.0})
+    params = [p for p in model.parameters() if p.requires_grad]
+    groups = build_param_groups(model, cfg)
     opt = torch.optim.AdamW(groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
     from transformers import get_cosine_schedule_with_warmup
     sched = get_cosine_schedule_with_warmup(opt, int(cfg.warmup_frac * total), total)

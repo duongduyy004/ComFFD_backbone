@@ -105,7 +105,11 @@ class LoraTrunk(nn.Module):
             lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
                               target_modules=list(lora_targets), bias="none")
             self.base = get_peft_model(vit, lcfg)
-        elif peft == "ln":
+        elif peft == "ln" or peft == "lora+ln":
+            if peft == "lora+ln":  # Arm 4: LoRA như "lora", rồi mở thêm mọi nn.LayerNorm (lr riêng, xem train.build_param_groups)
+                lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
+                                  target_modules=list(lora_targets), bias="none")
+                vit = get_peft_model(vit, lcfg)
             n_ln = 0
             for m in vit.modules():
                 if isinstance(m, nn.LayerNorm):
@@ -116,11 +120,11 @@ class LoraTrunk(nn.Module):
                 raise ValueError(f"peft='ln' nhưng {model_class} không có nn.LayerNorm")
             self.base = vit
         else:
-            raise ValueError(f"peft phải là 'lora' hoặc 'ln', nhận {peft!r}")
+            raise ValueError(f"peft phải là 'lora', 'ln' hoặc 'lora+ln', nhận {peft!r}")
 
     def ln_param_names(self) -> set:
         """Tên (tương đối với trunk) các tham số LayerNorm đang được train (rỗng khi peft='lora')."""
-        if self.peft != "ln":
+        if self.peft not in ("ln", "lora+ln"):
             return set()
         out = set()
         for mn, m in self.named_modules():

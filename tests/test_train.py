@@ -437,3 +437,51 @@ def test_train_step_with_mask_loss_runs(cfg_tiny, tiny):
     assert len(log) == 1 and np.isfinite(log.train_loss).all()
     ck = torch.load(d / "last.pt", map_location="cpu", weights_only=False)
     assert any(k.startswith("mask_head.") for k in ck["trainable"])
+
+
+# ---- Arm 4a: nhóm tham số LoRA+LN (06/12/2026) ----
+def _groups(tiny, **kw):
+    from ffd.model import Detector
+
+    kw = {"lora_r": 4, "lora_alpha": 8, "data_root": "x", **kw}
+    m = Detector(TrainConfig(**kw), vision_config=tiny["vision_config"])
+    return m, T.build_param_groups(m, TrainConfig(**kw))
+
+
+def test_lora_ln_optimizer_groups_lrs(tiny):
+    m, g = _groups(tiny, peft="lora+ln", lr=1e-4, lr_ln=2e-5, weight_decay=0.01)
+    assert [(x["lr"], x["weight_decay"]) for x in g] == [(1e-4, 0.01), (1e-4, 0.0), (2e-5, 0.0)]
+    ln = {id(p) for n, p in m.named_parameters() if n in m.no_decay_names()}
+    assert {id(p) for p in g[2]["params"]} == ln and len(ln) > 0
+    assert all(p.ndim == 1 for p in g[1]["params"]) and any(p.ndim > 1 for p in g[0]["params"])  # bias tách riêng
+
+
+def test_lora_only_groups_unchanged(tiny):
+    """peft lora, không đầu mask: đúng một nhóm như cũ (state_dict optimizer của last.pt cũ vẫn nạp được)."""
+    m, g = _groups(tiny, peft="lora", lr=1e-4, weight_decay=0.01)
+    assert len(g) == 1 and set(g[0]) == {"params", "weight_decay"} and g[0]["weight_decay"] == 0.01
+    assert [id(p) for p in g[0]["params"]] == [id(p) for _, p in m.named_parameters() if p.requires_grad]
+    m, g = _groups(tiny, peft="ln")
+    assert len(g) == 2 and all(set(x) == {"params", "weight_decay"} for x in g) and g[1]["weight_decay"] == 0.0
+
+
+def test_mask_head_in_lr_group_and_param_count_matches(tiny):
+    m, g = _groups(tiny, peft="lora+ln", mask_loss=True, lr=1e-4, lr_ln=2e-5)
+    mh = {id(p) for n, p in m.named_parameters() if n.startswith("mask_head.")}
+    assert mh
+    for x in g[:2]:
+        assert x["lr"] == 1e-4
+    assert mh <= {id(p) for x in g[:2] for p in x["params"]} and not mh & {id(p) for p in g[2]["params"]}
+    assert sum(p.numel() for x in g for p in x["params"]) == sum(p.numel() for p in m.parameters() if p.requires_grad)
+    for kw in ({"peft": "lora", "mask_loss": True}, {"peft": "ln", "mask_loss": True}):  # mask_head không bao giờ rơi
+        m, g = _groups(tiny, **kw)
+        assert sum(len(x["params"]) for x in g) == sum(1 for p in m.parameters() if p.requires_grad)
+
+
+def test_train_lora_ln_runs_three_groups(cfg_tiny, tiny):
+    c = dataclasses.replace(cfg_tiny, peft="lora+ln", run_name="a4a", max_epochs=2, mask_loss=True)
+    d = run(c, tiny)
+    ck = torch.load(d / "last.pt", map_location="cpu", weights_only=False)
+    assert [g["initial_lr"] for g in ck["optimizer"]["param_groups"]] == [1e-4, 1e-4, 2e-5]  # cosine giữ tỉ lệ lr
+    assert ck["epoch"] == 2
+    assert (d / "best.pt").exists()
