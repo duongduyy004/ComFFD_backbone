@@ -70,7 +70,38 @@ def _df(rows: list, cols: list) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
-def make_data_root(root: Path, seed: int = 0, legacy_seam: bool = True) -> Path:
+def _write_blend(ffpp: Path, aug: list, hw_of: dict) -> None:
+    """`manifest_aug_blend.parquet` + `rep_blend_report.json` MINH HỌA (06/12/2026), như preprocessing/build_rep_blend:
+    lấy rep qua filter_aug, bỏ dòng cuối (giả lập `small_area`), dòng chẵn soft (w 0.5, y 0.85) còn lại (1.0, 0.9).
+    Ảnh/mask chép sang aug_blend/ (mask mềm giả: mask cứng làm mờ)."""
+    from ffd.data.augfilter import filter_aug
+
+    rep = _df([a for a in aug if a["kind"] == "rep"], AUG_COLS)
+    kept, fs = filter_aug(rep)
+    man = kept.iloc[:-1].copy().reset_index(drop=True)
+    man["soft"] = [i % 2 == 0 for i in range(len(man))]
+    man["weight"] = np.where(man.soft, 0.5, 1.0)
+    man["target"] = np.where(man.soft, 0.85, 0.9)
+    for col in ("path", "mask_path"):
+        new = []
+        for p in man[col]:
+            q = "aug_blend/" + p[len("aug/"):]
+            (ffpp / q).parent.mkdir(parents=True, exist_ok=True)
+            if col == "path":
+                (ffpp / q).write_bytes((ffpp / p).read_bytes())
+            else:
+                m = cv2.imdecode(np.fromfile(str(ffpp / p), np.uint8), cv2.IMREAD_GRAYSCALE)
+                _write(ffpp / q, cv2.GaussianBlur(m, (0, 0), 3))
+            new.append(q)
+        man[col] = new
+    man.to_parquet(ffpp / "manifest_aug_blend.parquet", index=False)
+    (ffpp / "rep_blend_report.json").write_text(json.dumps({
+        "MINH_HOA": True, "n_rep_before_filter": fs["n_rep_before"], "tau_m": fs["tau_m"], "n_rep": fs["n_rep_kept"],
+        "n_rep_before_blend_drop": fs["n_rep_kept"], "n_rep_after_blend_drop": len(man),
+        "drops": {"small_area": 1}}), encoding="utf-8")
+
+
+def make_data_root(root: Path, seed: int = 0, legacy_seam: bool = True, blend: bool = False) -> Path:
     rng = np.random.default_rng(seed)
     root = Path(root)
     ffpp, cel = root / "ffpp", root / "celebdf"
@@ -118,6 +149,8 @@ def make_data_root(root: Path, seed: int = 0, legacy_seam: bool = True) -> Path:
     _df(aug, AUG_COLS).to_parquet(ffpp / "manifest_aug.parquet", index=False)
     _df(drops, DROP_COLS).to_parquet(ffpp / "drops.parquet", index=False)
     (ffpp / "params.json").write_text(json.dumps({"MINH_HOA": True, "jpeg_quality": JPEG_Q}), encoding="utf-8")
+    if blend:
+        _write_blend(ffpp, aug, {})
 
     cel_rows = []
     for v, (label, src) in enumerate([(0, "Celeb-real"), (0, "YouTube-real"), (1, "Celeb-synthesis"),

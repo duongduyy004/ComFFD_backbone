@@ -116,7 +116,7 @@ def check_run_data(cfg: TrainConfig) -> None:
     info = json.loads(p.read_text(encoding="utf-8"))
     check_arm_constants(cfg.arm, info, "dùng ckpt_root mới")
     rec = info.get("data_hashes") or {}
-    now = D.data_hashes(cfg.data_root)
+    now = D.data_hashes(cfg.data_root, cfg.aug_manifest)
     aug_bad = cfg.arm in AUG_ARMS and (rec.get("manifest_sha256") or {}).get("aug") != now["manifest_sha256"]["aug"]
     if (rec.get("manifest_sha256") or {}).get("raw") != now["manifest_sha256"]["raw"] \
             or rec.get("params_json_sha256") != now["params_json_sha256"] or aug_bad:

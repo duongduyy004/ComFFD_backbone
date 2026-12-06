@@ -80,7 +80,7 @@ def write_run_info(d, cfg: TrainConfig, extra: dict | None = None) -> None:
         "model_commit": extra.pop("model_commit", None),
         "versions": _versions(),
         "gpu": _gpu(),
-        "data_hashes": data_hashes(cfg.data_root),
+        "data_hashes": data_hashes(cfg.data_root, cfg.aug_manifest),
         **extra,
     }
     write_json_atomic(info, Path(d) / "run_info.json")

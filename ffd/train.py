@@ -331,7 +331,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             raise ValueError(f"model_commit khác run cũ ({info.get('model_commit')} != {commit}); không resume")
         check_arm_constants(cfg.arm, info, "không resume")
 
-    ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q, cfg.rep_label, cfg.strong_aug)  # tự gọi allow_read train/aug
+    ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q, cfg.rep_label, cfg.strong_aug,
+                   cfg.aug_manifest)  # tự gọi allow_read train/aug
     if not resume:  # ghi sau khi dựng model (commit HF đã resolve) và TrainList (aug_stats)
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
                  "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
@@ -352,7 +353,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         # Số batch/epoch = Arm 0 (raw + rep đã lọc) để bước tối ưu, cosine, patience khớp Arm 0
         groups = np.where(labels == 0, "real", np.where(sources == "rep", "rep", "fake"))
         sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, BALANCED_QUOTA,
-                                            math.ceil(n / cfg.batch_size))
+                                            math.ceil(ds.n_arm0 / cfg.batch_size))
     else:
         sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)
     per_epoch = len(sampler)

@@ -261,3 +261,22 @@ def test_main_uses_config_and_prints_settings_first(data_root, tmp_path, monkeyp
     for k in X.EFFECTIVE_KEYS:
         assert k in seen[0][0], k
     assert all(c[1] in ARMS for c in calls if c[0] == "eval")
+
+
+def test_check_run_data_uses_blend_manifest_hash(tmp_path):
+    from synth_ffpp import make_data_root
+
+    from ffd.data.ffpp import data_hashes
+
+    root = make_data_root(tmp_path / "d", blend=True)
+    c = _cfg_data(root, tmp_path, arm="raw_rep_filt", run_name="a2", aug_manifest="manifest_aug_blend")
+    d = tmp_path / "ck" / "a2"
+    d.mkdir(parents=True)
+    for h, ok in ((data_hashes(root, "manifest_aug_blend"), True), (data_hashes(root), False)):
+        (d / "run_info.json").write_text(json.dumps({"data_hashes": h, "arm_constants": {"filter_min_r": 0.75,
+                                                                                         "filter_mask": "median_rep"}}))
+        if ok:
+            X.check_run_data(c)
+        else:
+            with pytest.raises(ValueError, match="dữ liệu khác"):
+                X.check_run_data(c)

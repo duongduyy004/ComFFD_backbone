@@ -74,3 +74,19 @@ def test_write_run_info(tmp_path, data_root):
     assert j["config"]["jpeg_q"] == 95 and "torch" in j["versions"] and "gpu" in j
     assert j["data_hashes"]["params_json_sha256"] and j["data_hashes"]["manifest_sha256"]["raw"]
     assert [p.name for p in (tmp_path / "r").iterdir()] == ["run_info.json"]
+
+
+def test_run_info_hashes_blend_manifest(tmp_path):
+    from synth_ffpp import make_data_root
+
+    root = make_data_root(tmp_path / "d", blend=True)
+    base = write_hash(tmp_path / "a", cfg(tmp_path, data_root=root, arm="raw_rep_filt"))
+    blend = write_hash(tmp_path / "b", cfg(tmp_path, data_root=root, arm="raw_rep_filt", aug_manifest="manifest_aug_blend"))
+    import hashlib
+    assert blend == hashlib.sha256((root / "ffpp" / "manifest_aug_blend.parquet").read_bytes()).hexdigest()
+    assert base == hashlib.sha256((root / "ffpp" / "manifest_aug.parquet").read_bytes()).hexdigest() != blend
+
+
+def write_hash(d, c):
+    write_run_info(d, c, {})
+    return json.loads((d / "run_info.json").read_text(encoding="utf-8"))["data_hashes"]["manifest_sha256"]["aug"]
