@@ -428,3 +428,12 @@ def test_train_arm2_reads_blend_manifest(cfg_tiny, tiny, tmp_path):
     assert info["aug_stats"]["n_rep_before_blend_drop"] == 8 and info["aug_stats"]["n_rep"] == 7
     assert info["data_hashes"]["manifest_sha256"]["aug"] == hashlib.sha256(
         (root / "ffpp" / "manifest_aug_blend.parquet").read_bytes()).hexdigest()
+
+
+def test_train_step_with_mask_loss_runs(cfg_tiny, tiny):
+    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="m3", mask_loss=True, lambda_seg=0.3, max_epochs=1)
+    d = run(c, tiny)
+    log = pd.read_csv(d / "train_log.csv")
+    assert len(log) == 1 and np.isfinite(log.train_loss).all()
+    ck = torch.load(d / "last.pt", map_location="cpu", weights_only=False)
+    assert any(k.startswith("mask_head.") for k in ck["trainable"])

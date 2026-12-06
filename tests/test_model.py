@@ -268,3 +268,70 @@ def test_head_loss_without_w_unchanged():
     logit, y = torch.tensor([0.3, -1.2, 2.0]), torch.tensor([0.0, 1.0, 1.0])
     loss, _ = h.loss({"logit": logit}, {"L0": y})
     assert torch.equal(loss, F.binary_cross_entropy_with_logits(logit, y))
+
+
+# ---- Arm 3: đầu mask patch (06/12/2026) ----
+def test_trunk_returns_patch_last_shape(tiny):
+    out = LoraTrunk(**tiny, tap_layers=())(torch.randn(2, 3, 224, 224))
+    assert out["patch_last"].shape == (2, 256, 32) and out["cls"].shape == (2, 32)  # 16x16 patch, không có CLS
+
+
+def test_mask_head_shape():
+    from ffd.heads.mask import MaskHead
+
+    h = MaskHead(32, hidden=8)
+    assert h(torch.randn(3, 256, 32)).shape == (3, 16, 16)
+    with pytest.raises(ValueError):
+        h(torch.randn(3, 255, 32))  # không vuông
+
+
+def _ml(logit, gt, w, lam=0.3):
+    from ffd.heads.mask import mask_loss
+
+    return mask_loss(logit, gt, torch.as_tensor(w, dtype=torch.float32), lam)
+
+
+def test_mask_loss_ignores_zero_weight_and_handles_all_zero():
+    logit = torch.randn(3, 4, 4, requires_grad=True)
+    gt = torch.rand(3, 4, 4)
+    a = _ml(logit, gt, [1.0, 0.0, 1.0])
+    gt2 = gt.clone()
+    gt2[1] = 1 - gt2[1]
+    logit2 = logit.detach().clone()
+    logit2[1] = 50.0  # mẫu w=0: đổi logit/gt không đổi loss
+    assert torch.allclose(a, _ml(logit2, gt2, [1.0, 0.0, 1.0]))
+    z = _ml(logit, gt, [0.0, 0.0, 0.0])
+    assert float(z.detach()) == 0.0
+    z.backward()  # vẫn có đồ thị (không lỗi), grad = 0
+    assert torch.count_nonzero(logit.grad) == 0
+
+
+def test_dice_is_batch_level_real_images_contribute_bce_only():
+    import torch.nn.functional as F
+
+    logit = torch.randn(3, 4, 4)
+    gt = torch.zeros(3, 4, 4)
+    gt[2, 1:3, 1:3] = 1.0  # ảnh 0, 1 real (gt = 0), ảnh 2 có mask
+    w = [1.0, 1.0, 1.0]
+    p = torch.sigmoid(logit)
+    dice = 1 - (2 * (p * gt).sum() + 1.0) / (p.sum() + gt.sum() + 1.0)
+    want = 0.3 * (F.binary_cross_entropy_with_logits(logit, gt) + dice)
+    assert torch.allclose(_ml(logit, gt, w), want, atol=1e-6)
+    only_real = _ml(logit[:2], gt[:2], [1.0, 1.0])  # batch toàn real: Dice suy biến nhưng hữu hạn, không NaN
+    assert torch.isfinite(only_real)
+    # đạo hàm Dice theo p của ảnh real không chứa số hạng p*g (g = 0): chỉ qua mẫu số
+    assert float(_ml(torch.full((2, 4, 4), -20.0), torch.zeros(2, 4, 4), [1, 1])) < 0.01
+
+
+def test_mask_head_not_in_eval_forward(tiny):
+    d = Detector(cfg(mask_loss=True), vision_config=tiny["vision_config"])
+    x = torch.randn(2, 3, 224, 224)
+    d.train()
+    assert d(x)["mask_logit"].shape == (2, 16, 16)
+    d.eval()
+    assert "mask_logit" not in d(x)
+    off = Detector(cfg(), vision_config=tiny["vision_config"]).train()
+    assert "mask_logit" not in off(x) and not hasattr(off, "mask_head")
+    names = [n for n, p in d.named_parameters() if p.requires_grad]
+    assert any(n.startswith("mask_head.") for n in names)
+    assert all("lora_" in n or n.startswith(("head.", "mask_head.")) for n in names)

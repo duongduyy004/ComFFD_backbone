@@ -10,6 +10,7 @@ from torch import nn
 
 from .backbone import LoraTrunk
 from .heads import build_head
+from .heads.mask import MaskHead
 
 
 class Detector(nn.Module):
@@ -23,9 +24,11 @@ class Detector(nn.Module):
                                peft=cfg.peft)
         self.head = build_head(cfg.head, self.trunk.dim)  # dim lấy từ hidden_size, không hardcode
         self.feat_norm = bool(cfg.feat_norm)
+        if cfg.mask_loss:  # Arm 3: đầu mask phụ, chỉ chạy lúc train
+            self.mask_head = MaskHead(self.trunk.dim)
         ln = {f"trunk.{n}" for n in self.trunk.ln_param_names()}
         names = {n for n, p in self.named_parameters() if p.requires_grad}
-        other = sorted(n for n in names if not ("lora_" in n or n in ln or n.startswith("head.")))
+        other = sorted(n for n in names if not ("lora_" in n or n in ln or n.startswith(("head.", "mask_head."))))
         if other:  # chỉ LoRA / LayerNorm (tùy peft) và head được train
             raise AssertionError(f"tham số train ngoài dự kiến: {other[:5]}")
         if cfg.peft == "ln" and any("lora_" in n for n in names):
@@ -36,11 +39,15 @@ class Detector(nn.Module):
         return {f"trunk.{n}" for n in self.trunk.ln_param_names()}
 
     def forward(self, x):
-        """Dict của head phân loại ("logit")."""
+        """Dict của head phân loại ("logit"); thêm "mask_logit" [B, g, g] khi cfg.mask_loss và đang ở chế độ train."""
         out = self.trunk(x)
+        patch_last = out["patch_last"]
         if self.feat_norm:
             out = {**out, "cls": F.normalize(out["cls"].float(), dim=-1)}
-        return self.head(out)
+        pred = self.head(out)
+        if self.cfg.mask_loss and self.training:
+            pred["mask_logit"] = self.mask_head(patch_last)
+        return pred
 
     def trainable_state_dict(self):
         names = {n for n, p in self.named_parameters() if p.requires_grad}

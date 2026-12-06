@@ -50,6 +50,7 @@ from .data.trainset import TrainList
 from .data.transforms import eval_transform
 from .guards import allow_read
 from .io_utils import read_image, write_json_atomic
+from .heads.mask import mask_loss
 from .model import Detector
 from .rundir import prepare_run_dir, write_run_info
 from .stats import auc
@@ -332,7 +333,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         check_arm_constants(cfg.arm, info, "không resume")
 
     ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q, cfg.rep_label, cfg.strong_aug,
-                   cfg.aug_manifest)  # tự gọi allow_read train/aug
+                   cfg.aug_manifest, with_mask=cfg.mask_loss,
+                   mask_grid=model.trunk.grid)  # tự gọi allow_read train/aug
     if not resume:  # ghi sau khi dựng model (commit HF đã resolve) và TrainList (aug_stats)
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
                  "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
@@ -406,7 +408,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             if ds.weighted:  # chỉ khi có trọng số khác 1: run Arm 0 giữ nguyên phép tính cũ từng bit
                 tg["W"] = batch["weight"].to(device=device, dtype=torch.float32, non_blocking=True)
             with _autocast(device):
-                loss, _ = model.head.loss(model(x), tg)
+                pred = model(x)
+                loss, _ = model.head.loss(pred, tg)
+            if cfg.mask_loss:  # Arm 3: loss phụ trên patch token; mask_w = 0 cho FF++ fake (không có mask)
+                loss = loss + mask_loss(pred["mask_logit"], batch["mask"].to(device), batch["mask_w"].to(device),
+                                        cfg.lambda_seg)
             if not torch.isfinite(loss):
                 err = {"epoch": epoch, "step": step + 1, "loss": float(loss.detach()),
                        "video_ids": sorted(set(vids[batches[bi]].tolist()))}

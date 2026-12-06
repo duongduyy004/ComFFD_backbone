@@ -324,3 +324,39 @@ def test_blend_manifest_tid_leak_rejected(blend_root, tmp_path):
     m.to_parquet(p, index=False)
     with pytest.raises(LeakageError):
         TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
+
+
+# ---- Arm 3: mask patch cho TrainList (06/12/2026) ----
+def _bright_side(img):
+    """-1 nếu vùng sáng (hộp 'fake' của synth_ffpp, lệch trái) nằm nửa trái ảnh, +1 nếu nửa phải."""
+    col = img.mean(dim=(0, 1))  # 224 cột
+    d = (col - col.median()).abs()
+    return -1 if d[:112].sum() > d[112:].sum() else 1
+
+
+def test_dataset_mask_flip_consistent(data_root):
+    ds = TrainList(data_root, "raw_rep", 0, 0.0, 95, with_mask=True)
+    rep = [int(i) for i in ds.items.index[ds.items.source == "rep"]]
+    sides = set()
+    for e in range(1, 7):
+        for i in rep[:4]:
+            r = ds[(e, i)]
+            m = r["mask"]
+            assert m.shape == (16, 16) and m.dtype == torch.float32 and m.max() > 0
+            cols = m.sum(dim=0)
+            mask_side = -1 if cols[:8].sum() > cols[8:].sum() else 1
+            assert mask_side == _bright_side(r["image"])  # ảnh lật thì mask lật theo
+            sides.add(mask_side)
+    assert sides == {-1, 1}  # cả hai hướng lật đều được thử
+
+
+def test_dataset_mask_weights(data_root):
+    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95, with_mask=True)
+    it = ds.items
+    real = ds[int(it.index[it.label == 0][0])]
+    fake = ds[int(it.index[(it.source == "raw") & (it.label == 1)][0])]
+    rep = ds[int(it.index[it.source == "rep"][0])]
+    assert real["mask_w"] == 1.0 and real["mask"].abs().sum() == 0
+    assert fake["mask_w"] == 0.0 and fake["mask"].abs().sum() == 0  # FF++ fake không có mask: không tính loss mask
+    assert rep["mask_w"] == 1.0 and rep["mask"].sum() > 0 and 0 <= float(rep["mask"].min()) <= float(rep["mask"].max()) <= 1
+    assert "mask" not in TrainList(data_root, "raw_rep", 0, 0.5, 95)[0]  # mặc định không đọc mask

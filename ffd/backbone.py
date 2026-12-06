@@ -88,6 +88,7 @@ class LoraTrunk(nn.Module):
         vit, self.commit = load_vision_model(model_class, model_name, model_revision, vision_config)
         self.norm = Normalize(image_mean, image_std)
         self.dim = vit.config.hidden_size
+        self.grid = vit.config.image_size // vit.config.patch_size  # cạnh lưới patch (ViT-L/14 @224: 16)
         self.num_layers = vit.config.num_hidden_layers
         self.tap_layers = tuple(tap_layers)
         bad = [l for l in self.tap_layers if not 1 <= l <= self.num_layers]
@@ -131,7 +132,8 @@ class LoraTrunk(nn.Module):
         want = bool(self.tap_layers)
         o = self.base(pixel_values=self.norm(x), output_hidden_states=want)
         patch = {l: o.hidden_states[l][:, 1:] for l in self.tap_layers} if want else {}
-        return {"cls": o.pooler_output, "patch": patch}
+        # patch_last: token patch tầng cuối (không CLS), cho đầu mask phụ (Arm 3)
+        return {"cls": o.pooler_output, "patch": patch, "patch_last": o.last_hidden_state[:, 1:]}
 
 
 class NormalizedVision(nn.Module):
