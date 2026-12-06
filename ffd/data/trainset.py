@@ -58,10 +58,18 @@ class TrainList(Dataset):
         return len(self.items)
 
     def __getitem__(self, key) -> dict:
-        """key = i (dùng self.epoch) hoặc (epoch, i) từ `train.EpochBatchSampler` (worker sống lâu không thấy
-        set_epoch của tiến trình chính, nên epoch đi kèm chỉ số). Cùng (epoch, i) -> cùng ảnh."""
-        epoch, i = key if isinstance(key, tuple) else (self.epoch, key)
-        rng = np.random.default_rng(io_utils.item_seed(str(self.seed), str(epoch), str(i)))
+        """key = i (dùng self.epoch), (epoch, i) từ `train.EpochBatchSampler` hoặc (epoch, i, occ) từ
+        `train.BalancedEpochBatchSampler` (worker sống lâu không thấy set_epoch của tiến trình chính, nên epoch đi
+        kèm chỉ số). Cùng key -> cùng ảnh. occ = số lần i đã bị bốc trước đó trong epoch: occ > 0 đổi seed augment
+        để ảnh lặp trong một epoch không có tham số augment giống nhau; occ = 0 giữ seed như (epoch, i)."""
+        occ = 0
+        if isinstance(key, tuple):
+            epoch, i, *rest = key
+            occ = rest[0] if rest else 0
+        else:
+            epoch, i = self.epoch, key
+        parts = (str(self.seed), str(epoch), str(i)) + ((str(occ),) if occ else ())
+        rng = np.random.default_rng(io_utils.item_seed(*parts))
         x, jpg, _ = train_transform(io_utils.read_image(self._paths[i]), rng, self.p_jpeg, self.jpeg_q)
         row = self.items.iloc[i]
         return {"image": x, "label": float(row.label), "source": str(row.source), "jpeg": jpg}

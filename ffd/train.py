@@ -58,6 +58,7 @@ LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "val_acc", "val_precision", "val_recall", "val_f1",
             "frac_real", "frac_rep", "frac_jpeg", "seconds", "data_seconds", "val_seconds"]
 TOL = 1e-4
+BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32 (Arm 1+)
 
 
 def is_better(new, best, tol: float = TOL, metric: str = "auc") -> bool:
@@ -109,6 +110,63 @@ class EpochBatchSampler:
 
     def __len__(self) -> int:
         return len(self.batches)
+
+
+class BalancedEpochBatchSampler:
+    """Batch cân bằng theo nhóm (Arm 1+, 06/12/2026). `groups[i]` ∈ {"real", "fake", "rep"}; mỗi batch lấy
+    `round(bs * quota[g])` ảnh từ nhóm g (16/8/8 ở bs=32), `n_batches` batch/epoch. Mỗi nhóm đi qua dòng hoán vị
+    xoay vòng (generator seed*100_003+epoch, mỗi vòng một hoán vị mới), nên batch cuối cũng đủ thành phần và nhóm
+    nhỏ hơn hạn ngạch được bốc có hoàn lại thay vì co batch. Phần tử = (epoch, i, occ), occ = số lần i đã bị bốc
+    trước đó trong epoch (0 ở lần đầu) để dataset đổi seed augment cho ảnh lặp. Nhóm rỗng -> ValueError."""
+
+    def __init__(self, groups, bs: int, seed: int, quota: dict, n_batches: int):
+        self.groups = np.asarray(groups).astype(str)
+        self.bs, self.seed, self.n_batches, self.epoch = int(bs), int(seed), int(n_batches), 1
+        if self.n_batches < 1:
+            raise ValueError(f"n_batches phải >= 1, nhận {n_batches}")
+        self.counts = {g: int(round(self.bs * q)) for g, q in quota.items()}
+        if any(c < 1 for c in self.counts.values()) or sum(self.counts.values()) != self.bs:
+            raise ValueError(f"Hạn ngạch {quota} không chia đều bs={self.bs}: số ảnh/nhóm {self.counts}")
+        self.members = {}
+        for g in self.counts:
+            m = np.flatnonzero(self.groups == g)
+            if len(m) == 0:
+                raise ValueError(f"Nhóm {g!r} rỗng nhưng hạn ngạch {quota[g]} > 0 (arm không có ảnh {g})")
+            self.members[g] = m
+        self._build()
+
+    def _build(self) -> None:
+        per = {}
+        for g, m in self.members.items():
+            gen = torch.Generator().manual_seed(self.seed * 100_003 + self.epoch)
+            need = self.n_batches * self.counts[g]
+            stream = []
+            while len(stream) < need:
+                stream.extend(m[torch.randperm(len(m), generator=gen).numpy()].tolist())
+            per[g] = stream[:need]
+        seen: dict = {}
+        self.batches, self._occ = [], []
+        for b in range(self.n_batches):
+            idx = []
+            for g, c in self.counts.items():
+                idx.extend(per[g][b * c:(b + 1) * c])
+            occ = []
+            for i in idx:
+                occ.append(seen.get(i, 0))
+                seen[i] = occ[-1] + 1
+            self.batches.append(idx)
+            self._occ.append(occ)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self._build()
+
+    def __iter__(self):
+        e = self.epoch
+        return iter([[(e, i, o) for i, o in zip(b, oc)] for b, oc in zip(self.batches, self._occ)])
+
+    def __len__(self) -> int:
+        return self.n_batches
 
 
 # ---------------------------------------------------------------- DataLoader
@@ -290,7 +348,14 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     n = len(ds)
     if n == 0:
         raise ValueError("Tập train rỗng")
-    per_epoch = math.ceil(n / cfg.batch_size)
+    if cfg.sampler == "balanced":
+        # Số batch/epoch = Arm 0 (raw + rep đã lọc) để bước tối ưu, cosine, patience khớp Arm 0
+        groups = np.where(labels == 0, "real", np.where(sources == "rep", "rep", "fake"))
+        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, BALANCED_QUOTA,
+                                            math.ceil(n / cfg.batch_size))
+    else:
+        sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)
+    per_epoch = len(sampler)
     total = cfg.max_epochs * per_epoch
 
     named = [(k, p) for k, p in model.named_parameters() if p.requires_grad]
@@ -317,7 +382,6 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         _truncate_log(d / "train_log.csv", epoch)
 
     name = run_name_of(cfg)
-    sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)
     loader = torch.utils.data.DataLoader(ds, batch_sampler=sampler,
                                          **loader_kwargs(cfg.num_workers, device, cfg.seed, persistent=True))
     val_loader = eval_loader(val_df, cfg.batch_size, device, cfg.num_workers, persistent=True)
@@ -329,6 +393,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         ds.set_epoch(epoch)
         sampler.set_epoch(epoch)
         batches = sampler.batches
+        drawn = np.fromiter((i for b in batches for i in b), dtype=np.int64)  # ảnh thực sự được bốc trong epoch
+        n_seen = len(drawn)
         loss_sum, n_jpeg, data_s = 0.0, 0, 0.0
         pb = progress.bar(loader, total=len(batches), desc=f"train {name} e{epoch}/{cfg.max_epochs}", unit="batch")
         t_ready = time.perf_counter()
@@ -368,16 +434,16 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             _atomic_save({"trainable": best_state, **best}, d / "best.pt")
         bad = 0 if improved(new, old, metric=metric) else bad + 1
         _append_log(d / "train_log.csv", {
-            "epoch": epoch, "step": step, "train_loss": loss_sum / n, "lr": sched.get_last_lr()[0],
+            "epoch": epoch, "step": step, "train_loss": loss_sum / n_seen, "lr": sched.get_last_lr()[0],
             "val_auc_frame": m["auc_frame"], "val_bce": m["bce"], "val_acc": m["acc"],
             "val_precision": m["precision"], "val_recall": m["recall"], "val_f1": m["f1"],
-            "frac_real": float(np.mean(labels == 0)), "frac_rep": float(np.mean(sources == "rep")),
-            "frac_jpeg": n_jpeg / n,
+            "frac_real": float(np.mean(labels[drawn] == 0)), "frac_rep": float(np.mean(sources[drawn] == "rep")),
+            "frac_jpeg": n_jpeg / n_seen,
             "seconds": time.perf_counter() - t0, "data_seconds": data_s, "val_seconds": val_s})
         _atomic_save({"trainable": model.trainable_state_dict(), "optimizer": opt.state_dict(),
                       "scheduler": sched.state_dict(), "rng": _rng_state(), "epoch": epoch, "step": step,
                       "best": best, "best_state": best_state, "bad_epochs": bad}, d / "last.pt")
-        print(f"[{name}] epoch {epoch}: loss {loss_sum / n:.4f} | "
+        print(f"[{name}] epoch {epoch}: loss {loss_sum / n_seen:.4f} | "
               f"val ACC {m['acc']:.4f} AUC {m['auc_frame']:.4f} "
               f"PREC {m['precision']:.4f} REC {m['recall']:.4f} F1 {m['f1']:.4f} BCE {m['bce']:.4f} | "
               f"best e{best['epoch']}, bad {bad}/{cfg.patience}", file=sys.stderr, flush=True)

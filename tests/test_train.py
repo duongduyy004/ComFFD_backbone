@@ -299,3 +299,113 @@ def test_persistent_workers_same_result(cfg_tiny, tiny):
     b = pd.read_csv(run(dataclasses.replace(cfg_tiny, run_name="w1", num_workers=1, max_epochs=2, batch_size=96),
                         tiny) / "train_log.csv")
     assert np.allclose(a.train_loss, b.train_loss, rtol=1e-5) and np.allclose(a.val_auc_frame, b.val_auc_frame)
+
+
+# ---- Arm 1: sampler cân bằng 16/8/8 (06/12/2026) ----
+QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}
+
+
+def _groups(nr=50, nf=30, np_=20):
+    return np.array(["real"] * nr + ["fake"] * nf + ["rep"] * np_)
+
+
+def _comp(g, batch):
+    return {k: sum(g[i] == k for i in batch) for k in QUOTA}
+
+
+def test_balanced_batch_composition():
+    g = _groups()
+    s = T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, n_batches=7)
+    s.set_epoch(1)
+    assert len(s.batches) == 7
+    for b in s.batches:  # kể cả batch cuối
+        assert _comp(g, b) == {"real": 16, "fake": 8, "rep": 8}
+    first = [list(b) for b in s.batches]
+    s.set_epoch(1)
+    assert [list(b) for b in s.batches] == first
+    s.set_epoch(2)
+    assert [list(b) for b in s.batches] != first
+
+
+def test_balanced_len_equals_arm0_batches():
+    import math
+
+    s = T.BalancedEpochBatchSampler(_groups(), 32, 0, QUOTA, n_batches=math.ceil(100 / 32))
+    assert len(s) == 4 == len(list(iter(s)))
+
+
+def test_balanced_real_cycles_uniformly():
+    g = _groups()
+    s = T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, n_batches=7)  # 7*16 = 112 lượt real / 50 ảnh
+    real_draws = [i for b in s.batches for i in b if g[i] == "real"]
+    cnt = np.bincount(real_draws, minlength=50)[:50]
+    assert set(cnt.tolist()) <= {2, 3} and cnt.sum() == 112
+    half = len(s.batches) // 2
+    for part in (s.batches[:half], s.batches[half:]):
+        assert all(_comp(g, b)["real"] == 16 for b in part)
+
+
+def test_balanced_occ_increments_and_seeds_differ(data_root, monkeypatch):
+    from ffd.data import trainset as TS
+    from ffd.data.trainset import TrainList
+
+    g = np.array(["real"] * 4 + ["fake"] * 4 + ["rep"] * 3)  # rep (3) < quota (8): chọn có hoàn lại
+    s = T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, n_batches=2)
+    s.set_epoch(1)
+    keys = [k for b in s for k in b]
+    seen, occ = {}, {}
+    for e, i, o in keys:
+        assert e == 1 and o == occ.get(i, 0)  # occ = số lần i đã được bốc trước đó trong epoch
+        occ[i] = o + 1
+    assert max(occ.values()) > 1 and any(o > 0 for _, _, o in keys)
+    states = []
+    orig = TS.train_transform
+
+    def spy(img, rng, *a, **k):
+        states.append(str(rng.bit_generator.state["state"]))
+        return orig(img, rng, *a, **k)
+
+    monkeypatch.setattr(TS, "train_transform", spy)
+    ds = TrainList(data_root, "raw", 0, 0.5, 95)
+    ds[(1, 3)], ds[(1, 3, 0)], ds[(1, 3, 1)], ds[(1, 3, 2)]
+    assert states[0] == states[1] and len({states[1], states[2], states[3]}) == 3
+
+
+def test_quota_rounding_and_invalid_quota_raise():
+    g = _groups()
+    assert T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, 1).counts == {"real": 16, "fake": 8, "rep": 8}
+    for bs, q in ((30, QUOTA), (2, QUOTA), (32, {"real": 0.5, "fake": 0.5, "rep": 0.5})):
+        with pytest.raises(ValueError):
+            T.BalancedEpochBatchSampler(g, bs, 0, q, 1)
+
+
+def test_trainlist_int_key_unchanged(data_root):
+    from ffd.data.trainset import TrainList
+
+    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    ds.set_epoch(2)
+    a, b, c = ds[5], ds[(2, 5)], ds[(2, 5, 0)]
+    assert torch.equal(a["image"], b["image"]) and torch.equal(a["image"], c["image"]) and a["jpeg"] == c["jpeg"]
+
+
+def test_balanced_empty_group_raises():
+    g = np.array(["real"] * 10 + ["fake"] * 10)
+    with pytest.raises(ValueError, match="rep"):
+        T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, 2)
+
+
+def test_balanced_small_group_resamples():
+    g = np.array(["real"] * 20 + ["fake"] * 20 + ["rep"] * 3)
+    s = T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, 3)
+    for b in s.batches:
+        assert _comp(g, b) == {"real": 16, "fake": 8, "rep": 8}
+        assert all(0 <= i < len(g) for i in b)
+    assert {i for b in s.batches for i in b if g[i] == "rep"} <= {40, 41, 42}
+
+
+def test_train_uses_balanced_sampler(cfg_tiny, tiny):
+    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="bal", sampler="balanced", max_epochs=2)
+    d = run(c, tiny)  # raw_rep tổng hợp: 112 ảnh -> 4 batch/epoch như Arm 0
+    log = pd.read_csv(d / "train_log.csv")
+    assert (log.frac_real == 0.5).all() and (log.frac_rep == 0.25).all()
+    assert json.loads((d / "done.flag").read_text())["total_steps"] == 2 * 4
