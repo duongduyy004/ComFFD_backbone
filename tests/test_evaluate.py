@@ -174,3 +174,10 @@ def test_eval_rejects_changed_celebdf_manifest(trained, data_root, tmp_path):
     assert _ev(trained, data_root=root, datasets=("val",)).exists()
 
 
+
+
+def test_result_config_has_arm_keys(trained):
+    r = json.loads(_ev(trained, datasets=("val",)).read_text(encoding="utf-8"))
+    for k, v in (("sampler", "epoch"), ("rep_label", 1.0), ("strong_aug", False), ("aug_manifest", "manifest_aug"),
+                 ("mask_loss", False), ("lambda_seg", 0.3), ("lr_ln", 2e-5), ("p_stress", 0.0), ("stress_k", 0.35)):
+        assert r["config"][k] == v, k

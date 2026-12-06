@@ -450,10 +450,10 @@ def _opt_groups(tiny, **kw):
 
 def test_lora_ln_optimizer_groups_lrs(tiny):
     m, g = _opt_groups(tiny, peft="lora+ln", lr=1e-4, lr_ln=2e-5, weight_decay=0.01)
-    assert [(x["lr"], x["weight_decay"]) for x in g] == [(1e-4, 0.01), (1e-4, 0.0), (2e-5, 0.0)]
+    assert [(x["lr"], x["weight_decay"]) for x in g] == [(1e-4, 0.01), (2e-5, 0.0)]
     ln = {id(p) for n, p in m.named_parameters() if n in m.no_decay_names()}
-    assert {id(p) for p in g[2]["params"]} == ln and len(ln) > 0
-    assert all(p.ndim == 1 for p in g[1]["params"]) and any(p.ndim > 1 for p in g[0]["params"])  # bias tách riêng
+    assert {id(p) for p in g[1]["params"]} == ln and len(ln) > 0
+    assert any(p.ndim == 1 for p in g[0]["params"])  # bias của head giữ weight decay như peft lora
 
 
 def test_lora_only_groups_unchanged(tiny):
@@ -469,9 +469,8 @@ def test_mask_head_in_lr_group_and_param_count_matches(tiny):
     m, g = _opt_groups(tiny, peft="lora+ln", mask_loss=True, lr=1e-4, lr_ln=2e-5)
     mh = {id(p) for n, p in m.named_parameters() if n.startswith("mask_head.")}
     assert mh
-    for x in g[:2]:
-        assert x["lr"] == 1e-4
-    assert mh <= {id(p) for x in g[:2] for p in x["params"]} and not mh & {id(p) for p in g[2]["params"]}
+    assert g[0]["lr"] == 1e-4
+    assert mh <= {id(p) for p in g[0]["params"]} and not mh & {id(p) for p in g[1]["params"]}
     assert sum(p.numel() for x in g for p in x["params"]) == sum(p.numel() for p in m.parameters() if p.requires_grad)
     for kw in ({"peft": "lora", "mask_loss": True}, {"peft": "ln", "mask_loss": True}):  # mask_head không bao giờ rơi
         m, g = _opt_groups(tiny, **kw)
@@ -482,7 +481,7 @@ def test_train_lora_ln_runs_three_opt_groups(cfg_tiny, tiny):
     c = dataclasses.replace(cfg_tiny, peft="lora+ln", run_name="a4a", max_epochs=2, mask_loss=True)
     d = run(c, tiny)
     ck = torch.load(d / "last.pt", map_location="cpu", weights_only=False)
-    assert [g["initial_lr"] for g in ck["optimizer"]["param_groups"]] == [1e-4, 1e-4, 2e-5]  # cosine giữ tỉ lệ lr
+    assert [g["initial_lr"] for g in ck["optimizer"]["param_groups"]] == [1e-4, 2e-5]  # cosine giữ tỉ lệ lr
     assert ck["epoch"] == 2
     assert (d / "best.pt").exists()
 
@@ -502,8 +501,8 @@ def test_real_rows_never_stressed_and_stressed_rows_zero_mask_weight(cfg_tiny, t
     pairs, mw = [], []
     orig_draw, orig_ml = T.draw_stress_mask, T.mask_loss
 
-    def spy_draw(labels, p):
-        m = orig_draw(labels, p)
+    def spy_draw(labels, p, generator=None):
+        m = orig_draw(labels, p, generator)
         pairs.append((labels.clone(), m.clone()))
         return m
 
@@ -521,3 +520,48 @@ def test_real_rows_never_stressed_and_stressed_rows_zero_mask_weight(cfg_tiny, t
         assert not (sm & (lab == 0)).any() and sm.any()  # real không bao giờ bị stress
         assert (w[sm] == 0).all()  # hàng bị stress: mask_w = 0
         assert (w[~sm & (lab == 0)] == 1).all()
+
+
+# ---- sau review: nhóm seed riêng, stress tất định theo batch, frac_jpeg, balanced+raw ----
+def test_balanced_groups_use_independent_permutations():
+    g = np.array(["real"] * 20 + ["fake"] * 20 + ["rep"] * 20)
+    s = T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, n_batches=5)  # fake, rep cùng cỡ 20: không được cùng hoán vị
+    fake = [i - 20 for b in s.batches for i in b if g[i] == "fake"]
+    rep = [i - 40 for b in s.batches for i in b if g[i] == "rep"]
+    assert fake != rep and sorted(fake[:20]) == list(range(20))
+
+
+def test_draw_stress_mask_deterministic_given_generator():
+    labels = torch.ones(64)
+    a = T.draw_stress_mask(labels, 0.5, torch.Generator().manual_seed(7))
+    b = T.draw_stress_mask(labels, 0.5, torch.Generator().manual_seed(7))
+    c = T.draw_stress_mask(labels, 0.5, torch.Generator().manual_seed(8))
+    assert torch.equal(a, b) and not torch.equal(a, c)
+
+
+def test_stress_noise_reproducible_per_batch_seed(tiny):
+    from ffd.model import Detector
+
+    d = Detector(TrainConfig(data_root="x", lora_r=4, lora_alpha=8, peft="lora+ln"), vision_config=tiny["vision_config"]).train()
+    x, sm = torch.randn(2, 3, 224, 224), torch.tensor([True, True])
+    d.seed_stress(11)
+    a = d(x, sm)["logit"]
+    d.seed_stress(11)  # như sau resume: cùng (seed, epoch, bước) -> cùng nhiễu dù generator đã bị dùng trước đó
+    b = d(x, sm)["logit"]
+    d.seed_stress(12)
+    c = d(x, sm)["logit"]
+    assert torch.equal(a, b) and not torch.equal(a, c)
+
+
+def test_balanced_with_raw_arm_fails_before_creating_run_dir(cfg_tiny, tiny):
+    c = dataclasses.replace(cfg_tiny, sampler="balanced", arm="raw", run_name="bad")
+    with pytest.raises(ValueError, match="balanced"):
+        run(c, tiny)
+    assert not (c.ckpt_root / "bad").exists()
+
+
+def test_frac_jpeg_blank_when_strong_aug(cfg_tiny, tiny):
+    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="sa", strong_aug=True, max_epochs=1)
+    assert pd.read_csv(run(c, tiny) / "train_log.csv").frac_jpeg.isna().all()
+    c0 = dataclasses.replace(cfg_tiny, run_name="nosa", max_epochs=1, p_jpeg=1.0)
+    assert (pd.read_csv(run(c0, tiny) / "train_log.csv").frac_jpeg == 1.0).all()

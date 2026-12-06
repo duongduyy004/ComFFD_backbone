@@ -26,6 +26,7 @@ class Detector(nn.Module):
         self.head = build_head(cfg.head, self.trunk.dim)  # dim lấy từ hidden_size, không hardcode
         self.feat_norm = bool(cfg.feat_norm)
         self._stress_gens: dict = {}
+        self._stress_seed = None
         if cfg.mask_loss:  # Arm 3: đầu mask phụ, chỉ chạy lúc train
             self.mask_head = MaskHead(self.trunk.dim)
         ln = {f"trunk.{n}" for n in self.trunk.ln_param_names()}
@@ -43,7 +44,9 @@ class Detector(nn.Module):
         return {f"trunk.{n}" for n in self.trunk.ln_param_names()}
 
     def _stress_generator(self, device):
-        """Generator nhiễu của Patch Stress, dựng từ thiết bị của đầu vào (seed = cfg.seed) và dùng lại."""
+        """Generator nhiễu của Patch Stress, dựng từ thiết bị của đầu vào và dùng lại. Dựng lần đầu với seed
+        cfg.seed + 1; train gọi `seed_stress` trước mỗi batch để chuỗi nhiễu phụ thuộc (seed, epoch, bước), không phụ
+        thuộc lịch sử generator (resume cho đúng nhiễu như run liền mạch)."""
         device = torch.device(device)
         g = self._stress_gens.get(device.type)
         if g is None or g.device != device:
@@ -52,11 +55,18 @@ class Detector(nn.Module):
             self._stress_gens[device.type] = g
         return g
 
+    def seed_stress(self, seed: int | None) -> None:
+        """Đặt seed cho nhiễu Patch Stress của batch kế tiếp (None: để generator chạy tiếp)."""
+        self._stress_seed = None if seed is None else int(seed)
+
     def forward(self, x, stress_mask=None):
         """Dict của head phân loại ("logit"); thêm "mask_logit" [B, g, g] khi cfg.mask_loss và đang ở chế độ train.
         `stress_mask` [B] bool (Arm 4): hàng True bị Selective Patch Stress; bỏ qua ở eval và khi None."""
         if stress_mask is not None and self.training:
-            out = self.trunk.forward_stress(x, stress_mask, self.cfg.stress_k, self._stress_generator(x.device))
+            g = self._stress_generator(x.device)
+            if self._stress_seed is not None:
+                g.manual_seed(self._stress_seed)
+            out = self.trunk.forward_stress(x, stress_mask, self.cfg.stress_k, g)
         else:
             out = self.trunk(x)
         patch_last = out["patch_last"]

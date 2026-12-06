@@ -149,10 +149,10 @@ def test_new_keys_default_do_not_change_hash(tmp_path):
 
 def test_new_key_changes_hash(tmp_path):
     base = config_hash(load_train_config(wr(tmp_path)))
-    for kv in ({"sampler": "balanced"}, {"rep_label": 0.9}, {"strong_aug": True}, {"mask_loss": True},
+    for kv in ({"sampler": "balanced", "arm": "raw_rep"}, {"rep_label": 0.9}, {"strong_aug": True}, {"mask_loss": True},
                {"aug_manifest": "manifest_aug_blend"}, {"lambda_seg": 0.5}, {"lr_ln": 1e-5}, {"p_stress": 0.5},
                {"stress_k": 0.5}, {"peft": "lora+ln"}):
-        assert config_hash(load_train_config(wr(tmp_path), kv)) != base, kv
+        assert config_hash(load_train_config(wr(tmp_path), kv)) != base, kv  # (arm đổi cũng đổi hash: kiểm khóa còn lại ở test khác)
 
 
 def test_invalid_values_rejected(tmp_path):
@@ -163,3 +163,21 @@ def test_invalid_values_rejected(tmp_path):
         with pytest.raises(ValueError):
             load_train_config(wr(tmp_path), kv)
     assert load_train_config(wr(tmp_path), {"peft": "lora+ln"}).peft == "lora+ln"
+
+
+def test_numeric_arm_keys_reject_strings_and_bools_with_valueerror(tmp_path):
+    for k in ("rep_label", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
+        for bad in ("0.5", True, None, [0.5]):
+            with pytest.raises(ValueError, match=k):
+                load_train_config(wr(tmp_path), {k: bad})
+
+
+def test_balanced_sampler_needs_rep_arm(tmp_path):
+    with pytest.raises(ValueError, match="balanced"):
+        load_train_config(wr(tmp_path), {"sampler": "balanced", "arm": "raw"})
+    assert load_train_config(wr(tmp_path), {"sampler": "balanced", "arm": "raw_rep"}).sampler == "balanced"
+
+
+def test_sampler_changes_hash_at_fixed_arm(tmp_path):
+    a = config_hash(load_train_config(wr(tmp_path), {"arm": "raw_rep"}))
+    assert a != config_hash(load_train_config(wr(tmp_path), {"arm": "raw_rep", "sampler": "balanced"}))

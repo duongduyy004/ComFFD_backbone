@@ -125,6 +125,12 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
     for k in ("strong_aug", "mask_loss"):
         if type(getattr(cfg, k)) is not bool:
             raise ValueError(f"{k} phải là true/false, nhận {getattr(cfg, k)!r}")
+    for k in ("rep_label", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
+        v = getattr(cfg, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):  # chuỗi/bool không được so sánh khoảng giá trị
+            raise ValueError(f"{k} phải là số, nhận {v!r}")
+    if cfg.sampler == "balanced" and cfg.arm == "raw":
+        raise ValueError("sampler 'balanced' cần ảnh rep (arm raw_rep hoặc raw_rep_filt), arm 'raw' không có nhóm rep")
     if not 0.0 < cfg.rep_label <= 1.0:
         raise ValueError(f"rep_label phải nằm trong (0, 1], nhận {cfg.rep_label}")
     if not 0.0 <= cfg.p_stress <= 1.0:

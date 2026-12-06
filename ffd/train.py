@@ -139,7 +139,9 @@ class BalancedEpochBatchSampler:
     def _build(self) -> None:
         per = {}
         for g, m in self.members.items():
-            gen = torch.Generator().manual_seed(self.seed * 100_003 + self.epoch)
+            # seed riêng từng nhóm: cùng cỡ không được cùng hoán vị (sẽ ghép cặp frame fake/rep tương ứng)
+            gi = list(self.members).index(g)
+            gen = torch.Generator().manual_seed(int(np.random.SeedSequence([self.seed, self.epoch, gi]).generate_state(1)[0]))
             need = self.n_batches * self.counts[g]
             stream = []
             while len(stream) < need:
@@ -307,25 +309,24 @@ def _reconcile_best(path: Path, best, best_state) -> None:
         _atomic_save({"trainable": best_state, **best}, path)
 
 
-def draw_stress_mask(labels: torch.Tensor, p: float) -> torch.Tensor:
+def draw_stress_mask(labels: torch.Tensor, p: float, generator: torch.Generator | None = None) -> torch.Tensor:
     """[B] bool: mỗi mẫu fake/rep (label > 0.5) bị stress với xác suất p; real không bao giờ. p = 0 -> toàn False và
-    KHÔNG dùng RNG (run Arm 0-3 giữ nguyên chuỗi ngẫu nhiên). Dùng RNG torch CPU toàn cục (có trong last.pt)."""
+    KHÔNG dùng RNG (run Arm 0-3 giữ nguyên chuỗi ngẫu nhiên). `generator` (train truyền generator seed theo
+    (seed, epoch, bước)) làm mặt nạ tái lập được sau resume; None -> RNG toàn cục."""
     if p <= 0:
         return torch.zeros(len(labels), dtype=torch.bool)
-    return (torch.rand(len(labels)) < p) & (labels.cpu() > 0.5)
+    return (torch.rand(len(labels), generator=generator) < p) & (labels.cpu() > 0.5)
 
 
 def build_param_groups(model, cfg: TrainConfig) -> list[dict]:
     """Nhóm tham số cho AdamW. peft "lora": một nhóm như cũ; "ln": nhóm thứ hai LayerNorm không weight decay (như cũ,
     state_dict optimizer của run cũ vẫn nạp được). "lora+ln" (Arm 4): [LoRA + head + mask_head, lr, wd] +
-    [bias của chúng, lr, wd 0] + [LayerNorm, lr_ln, wd 0]. Số tham số mọi nhóm phải bằng số tham số requires_grad
+    [LayerNorm, lr_ln, wd 0]. Số tham số mọi nhóm phải bằng số tham số requires_grad
     (mask_head không được rơi khỏi optimizer)."""
     named = [(k, p) for k, p in model.named_parameters() if p.requires_grad]
     nd = model.no_decay_names()
-    if cfg.peft == "lora+ln":
-        rest = [p for k, p in named if k not in nd]
-        groups = [{"params": [p for p in rest if p.ndim > 1], "weight_decay": cfg.weight_decay, "lr": cfg.lr},
-                  {"params": [p for p in rest if p.ndim <= 1], "weight_decay": 0.0, "lr": cfg.lr},
+    if cfg.peft == "lora+ln":  # bias của head giữ weight decay như peft "lora" (chỉ LN khác: lr_ln, wd 0)
+        groups = [{"params": [p for k, p in named if k not in nd], "weight_decay": cfg.weight_decay, "lr": cfg.lr},
                   {"params": [p for k, p in named if k in nd], "weight_decay": 0.0, "lr": cfg.lr_ln}]
     else:
         groups = [{"params": [p for k, p in named if k not in nd], "weight_decay": cfg.weight_decay}]
@@ -346,6 +347,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         raise RuntimeError("Không có CUDA: train cần GPU (allow_cpu=True chỉ dành cho test).")
     device = torch.device(device or ("cuda" if has_cuda else "cpu"))
 
+    if cfg.sampler == "balanced" and cfg.arm == "raw":  # kiểm trước khi tạo thư mục run / run_info
+        raise ValueError("sampler 'balanced' cần ảnh rep (arm raw_rep hoặc raw_rep_filt), arm 'raw' không có nhóm rep")
     d = prepare_run_dir(cfg, resume=resume, force=force)
     if resume and not (d / "last.pt").exists():
         raise FileNotFoundError(f"Không có last.pt để resume trong {d}")
@@ -433,7 +436,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             tg = {"L0": batch["target"].to(device=device, dtype=torch.float32, non_blocking=True)}
             if ds.weighted:  # chỉ khi có trọng số khác 1: run Arm 0 giữ nguyên phép tính cũ từng bit
                 tg["W"] = batch["weight"].to(device=device, dtype=torch.float32, non_blocking=True)
-            stress = draw_stress_mask(batch["label"], cfg.p_stress) if cfg.p_stress > 0 else None
+            stress = None
+            if cfg.p_stress > 0:  # mặt nạ và nhiễu đều tất định theo (seed, epoch, bước): resume tái lập đúng
+                sseed = int(np.random.SeedSequence([cfg.seed, epoch, bi]).generate_state(1)[0])
+                stress = draw_stress_mask(batch["label"], cfg.p_stress, torch.Generator().manual_seed(sseed))
+                model.seed_stress(sseed + 1)
             with _autocast(device):
                 pred = model(x) if stress is None else model(x, stress.to(device))
                 loss, _ = model.head.loss(pred, tg)
@@ -476,7 +483,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             "val_auc_frame": m["auc_frame"], "val_bce": m["bce"], "val_acc": m["acc"],
             "val_precision": m["precision"], "val_recall": m["recall"], "val_f1": m["f1"],
             "frac_real": float(np.mean(labels[drawn] == 0)), "frac_rep": float(np.mean(sources[drawn] == "rep")),
-            "frac_jpeg": n_jpeg / n_seen,
+            "frac_jpeg": "" if cfg.strong_aug else n_jpeg / n_seen,  # StrongAug có JPEG riêng: cột này không áp dụng
             "seconds": time.perf_counter() - t0, "data_seconds": data_s, "val_seconds": val_s})
         _atomic_save({"trainable": model.trainable_state_dict(), "optimizer": opt.state_dict(),
                       "scheduler": sched.state_dict(), "rng": _rng_state(), "epoch": epoch, "step": step,
