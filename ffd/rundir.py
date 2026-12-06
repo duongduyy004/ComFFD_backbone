@@ -18,7 +18,7 @@ from .config import TrainConfig, config_hash, run_name_of
 from .io_utils import write_json_atomic
 
 # File kết quả của một run (cùng scores_*.parquet). error.json chỉ bị xóa khi force, không chặn chạy lại.
-STALE = ("best.pt", "last.pt", "train_log.csv", "result.json", "run_info.json", "done.flag")
+STALE = ("best.pt", "last.pt", "train_log.csv", "result.json", "result_calib.json", "run_info.json", "done.flag")
 
 
 def run_dir(cfg: TrainConfig) -> Path:

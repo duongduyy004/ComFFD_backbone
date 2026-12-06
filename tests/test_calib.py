@@ -17,7 +17,7 @@ def test_fit_calibration_recovers_known_temperature():
     z = rng.normal(0, 2.0, 20000)  # logit đã hiệu chỉnh
     y = (rng.random(20000) < _sig(z)).astype(int)
     cal = C.fit_calibration(3.0 * z, y)  # mô hình quá tự tin gấp 3
-    assert abs(cal["T"] - 3.0) < 0.3 and set(cal) == {"T", "tau", "youden_j"}
+    assert abs(cal["T"] - 3.0) < 0.3 and {"T", "tau", "youden_j", "tau_logit", "T_at_bound"} <= set(cal)
     assert 0.0 < cal["tau"] < 1.0 and 0.0 <= cal["youden_j"] <= 1.0
 
 
@@ -154,3 +154,27 @@ def test_cli_calib(run_dir):
 
     assert build_parser().parse_args(["calib", "--run", "x"]).run == "x"
     assert main(["calib", "--run", str(run_dir)]) == 0 and (run_dir / "result_calib.json").exists()
+
+
+# ---- sau review cuối ----
+def test_separable_val_does_not_saturate_auc_or_tau():
+    rng = np.random.default_rng(0)
+    y = np.array([0] * 500 + [1] * 500)
+    z = np.where(y == 1, 6.0, -6.0) + rng.normal(0, 1, 1000)
+    cal = C.fit_calibration(z, y)
+    assert cal["T_at_bound"] is True and cal["T"] == pytest.approx(0.05, abs=1e-6)
+    assert abs(cal["tau_logit"]) < 1e3 and 0.0 < cal["youden_j"] <= 1.0  # ngưỡng thật nằm ở logit, không mất do tau = 1.0
+    yt = np.array([0] * 500 + [1] * 500)
+    zt = np.where(yt == 1, 6.0, 0.0) + rng.normal(0, 3, 1000)
+    from ffd.stats import auc
+    df = pd.DataFrame({"video_id": [f"v{i}" for i in range(1000)], "frame_idx": 0, "label": yt, "method": "x", "logit": zt})
+    assert C._block(df, cal, 0)["auc_frame"] == pytest.approx(auc(yt, zt))  # T đơn điệu: AUC frame = AUC logit
+    assert "tau_logit" in cal
+
+
+def test_calibrate_run_records_val_hash_and_t_bound(run_dir):
+    import hashlib
+
+    r = json.loads(C.calibrate_run(run_dir).read_text(encoding="utf-8"))
+    assert r["scores_val_sha256"] == hashlib.sha256((run_dir / "scores_val.parquet").read_bytes()).hexdigest()
+    assert r["T_at_bound"] in (True, False)

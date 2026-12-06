@@ -90,3 +90,13 @@ def test_run_info_hashes_blend_manifest(tmp_path):
 def write_hash(d, c):
     write_run_info(d, c, {})
     return json.loads((d / "run_info.json").read_text(encoding="utf-8"))["data_hashes"]["manifest_sha256"]["aug"]
+
+
+def test_result_calib_is_stale_and_cleared_by_force(tmp_path):
+    c = cfg(tmp_path)
+    d = prepare_run_dir(c, resume=False, force=False)
+    (d / "result_calib.json").write_text("{}")
+    with pytest.raises(FileExistsError, match="result_calib"):
+        prepare_run_dir(c, resume=False, force=False)
+    prepare_run_dir(c, resume=False, force=True)
+    assert not (d / "result_calib.json").exists()
