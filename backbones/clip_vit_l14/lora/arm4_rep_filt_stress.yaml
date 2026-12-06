@@ -1,0 +1,46 @@
+# Arm 4 (CompFFD/ablation_arms_design.md): Arm 3 + LoRA + mọi LayerNorm (lr_ln riêng) + Selective Patch Stress (p=0.5, top 35% patch).
+# Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/arm4_rep_filt_stress.yaml
+# Chưa chạy thử trên GPU.
+data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
+ckpt_root: backbones/clip_vit_l14/lora/checkpoints
+
+model_class: CLIPVisionModel
+model_name: openai/clip-vit-large-patch14
+model_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41
+image_mean: [0.48145466, 0.4578275, 0.40821073]
+image_std: [0.26862954, 0.26130258, 0.27577711]
+lora_targets: [q_proj, v_proj]
+
+arm: raw_rep_filt
+run_name: arm4_rep_filt_stress
+seed: 0
+peft: lora+ln # LoRA + mọi nn.LayerNorm (thư mục lora chỉ quyết định ckpt_root)
+lora_r: 16
+lora_alpha: 16
+lora_dropout: 0.0
+feat_norm: false
+tap_layers: []
+head: binary
+batch_size: 32
+lr: 1.0e-4
+weight_decay: 0.01
+warmup_frac: 0.05
+max_epochs: 15
+patience: 3
+select_metric: auc
+p_jpeg: 0.5 # bị bỏ qua khi strong_aug: true (StrongAug đã có JPEG)
+jpeg_q: 95
+
+# ---- Arm 1 ----
+sampler: balanced
+rep_label: 0.9
+strong_aug: true
+aug_manifest: manifest_aug_blend # cần chạy preprocessing/build_rep_blend.py --write trước
+mask_loss: true
+lambda_seg: 0.3
+lr_ln: 2.0e-5
+p_stress: 0.5
+stress_k: 0.35
+
+grad_checkpointing: false
+num_workers: 4

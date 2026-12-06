@@ -307,6 +307,14 @@ def _reconcile_best(path: Path, best, best_state) -> None:
         _atomic_save({"trainable": best_state, **best}, path)
 
 
+def draw_stress_mask(labels: torch.Tensor, p: float) -> torch.Tensor:
+    """[B] bool: mỗi mẫu fake/rep (label > 0.5) bị stress với xác suất p; real không bao giờ. p = 0 -> toàn False và
+    KHÔNG dùng RNG (run Arm 0-3 giữ nguyên chuỗi ngẫu nhiên). Dùng RNG torch CPU toàn cục (có trong last.pt)."""
+    if p <= 0:
+        return torch.zeros(len(labels), dtype=torch.bool)
+    return (torch.rand(len(labels)) < p) & (labels.cpu() > 0.5)
+
+
 def build_param_groups(model, cfg: TrainConfig) -> list[dict]:
     """Nhóm tham số cho AdamW. peft "lora": một nhóm như cũ; "ln": nhóm thứ hai LayerNorm không weight decay (như cũ,
     state_dict optimizer của run cũ vẫn nạp được). "lora+ln" (Arm 4): [LoRA + head + mask_head, lr, wd] +
@@ -425,12 +433,15 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             tg = {"L0": batch["target"].to(device=device, dtype=torch.float32, non_blocking=True)}
             if ds.weighted:  # chỉ khi có trọng số khác 1: run Arm 0 giữ nguyên phép tính cũ từng bit
                 tg["W"] = batch["weight"].to(device=device, dtype=torch.float32, non_blocking=True)
+            stress = draw_stress_mask(batch["label"], cfg.p_stress) if cfg.p_stress > 0 else None
             with _autocast(device):
-                pred = model(x)
+                pred = model(x) if stress is None else model(x, stress.to(device))
                 loss, _ = model.head.loss(pred, tg)
             if cfg.mask_loss:  # Arm 3: loss phụ trên patch token; mask_w = 0 cho FF++ fake (không có mask)
-                loss = loss + mask_loss(pred["mask_logit"], batch["mask"].to(device), batch["mask_w"].to(device),
-                                        cfg.lambda_seg)
+                mw = batch["mask_w"].to(device)
+                if stress is not None:  # patch_last của hàng bị stress chứa nhiễu đúng ở vùng mask GT: bỏ khỏi loss mask
+                    mw = mw * (~stress).to(device, mw.dtype)
+                loss = loss + mask_loss(pred["mask_logit"], batch["mask"].to(device), mw, cfg.lambda_seg)
             if not torch.isfinite(loss):
                 err = {"epoch": epoch, "step": step + 1, "loss": float(loss.detach()),
                        "video_ids": sorted(set(vids[batches[bi]].tolist()))}

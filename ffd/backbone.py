@@ -22,7 +22,10 @@ Trạng thái: chưa chạy thử trên GPU.
 """
 from __future__ import annotations
 
+import math
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
@@ -138,6 +141,36 @@ class LoraTrunk(nn.Module):
         patch = {l: o.hidden_states[l][:, 1:] for l in self.tap_layers} if want else {}
         # patch_last: token patch tầng cuối (không CLS), cho đầu mask phụ (Arm 3)
         return {"cls": o.pooler_output, "patch": patch, "patch_last": o.last_hidden_state[:, 1:]}
+
+    def _last_layer_and_post(self):
+        """(lớp encoder cuối, post_layernorm) của vision model; dùng được cho model bọc peft lẫn model trơn."""
+        m = self.base.get_base_model() if hasattr(self.base, "get_base_model") else self.base
+        return m.encoder.layers[-1], m.post_layernorm
+
+    def forward_stress(self, x, stress_mask, k: float, generator):
+        """Selective Patch Stress (Arm 4): ở hàng có stress_mask, thay top ceil(k·N) patch (cos với CLS cao nhất, tính
+        trên đầu vào của lớp cuối) bằng nhiễu chuẩn có độ lệch chuẩn bằng std token patch của hàng đó, rồi chạy
+        lớp cuối và post_layernorm. Hàng không stress cho đúng kết quả `forward`. Trả cùng khóa như `forward`."""
+        want = bool(self.tap_layers)
+        o = self.base(pixel_values=self.norm(x), output_hidden_states=True)
+        h = o.hidden_states[-2].clone()  # đầu vào lớp cuối; clone vì ghi tại chỗ lên nút trung gian autograd sẽ hỏng backward
+        rows = stress_mask.to(h.device).nonzero().flatten()
+        if len(rows):
+            n = h.shape[1] - 1
+            m = math.ceil(k * n)
+            with torch.no_grad():
+                cos = F.cosine_similarity(h[rows, 1:], h[rows, :1], dim=-1)  # [R, N]
+                top = cos.topk(m, dim=1).indices + 1  # chỉ số token (bỏ CLS)
+                std = h[rows, 1:].float().std(dim=(1, 2))  # độ lệch chuẩn vô hướng theo hàng
+                z = torch.randn(len(rows), m, h.shape[-1], generator=generator, device=generator.device)
+                noise = (z.to(device=h.device, dtype=h.dtype) * std.to(h.dtype)[:, None, None])
+            h[rows[:, None], top] = noise
+        last, post = self._last_layer_and_post()
+        out = last(h, None)
+        out = out[0] if isinstance(out, tuple) else out
+        L = self.num_layers
+        patch = {l: (o.hidden_states[l] if l < L else out)[:, 1:] for l in self.tap_layers} if want else {}
+        return {"cls": post(out[:, 0]), "patch": patch, "patch_last": out[:, 1:]}
 
 
 class NormalizedVision(nn.Module):

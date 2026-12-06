@@ -5,6 +5,7 @@ Trạng thái: chưa chạy thử.
 """
 from __future__ import annotations
 
+import torch
 import torch.nn.functional as F
 from torch import nn
 
@@ -24,6 +25,7 @@ class Detector(nn.Module):
                                peft=cfg.peft)
         self.head = build_head(cfg.head, self.trunk.dim)  # dim lấy từ hidden_size, không hardcode
         self.feat_norm = bool(cfg.feat_norm)
+        self._stress_gens: dict = {}
         if cfg.mask_loss:  # Arm 3: đầu mask phụ, chỉ chạy lúc train
             self.mask_head = MaskHead(self.trunk.dim)
         ln = {f"trunk.{n}" for n in self.trunk.ln_param_names()}
@@ -40,9 +42,23 @@ class Detector(nn.Module):
         """Tham số không weight decay: LayerNorm khi LN-tuning (decay kéo gain về 0). LoRA và head giữ như cũ."""
         return {f"trunk.{n}" for n in self.trunk.ln_param_names()}
 
-    def forward(self, x):
-        """Dict của head phân loại ("logit"); thêm "mask_logit" [B, g, g] khi cfg.mask_loss và đang ở chế độ train."""
-        out = self.trunk(x)
+    def _stress_generator(self, device):
+        """Generator nhiễu của Patch Stress, dựng từ thiết bị của đầu vào (seed = cfg.seed) và dùng lại."""
+        device = torch.device(device)
+        g = self._stress_gens.get(device.type)
+        if g is None or g.device != device:
+            g = torch.Generator(device=device)
+            g.manual_seed(int(self.cfg.seed) + 1)
+            self._stress_gens[device.type] = g
+        return g
+
+    def forward(self, x, stress_mask=None):
+        """Dict của head phân loại ("logit"); thêm "mask_logit" [B, g, g] khi cfg.mask_loss và đang ở chế độ train.
+        `stress_mask` [B] bool (Arm 4): hàng True bị Selective Patch Stress; bỏ qua ở eval và khi None."""
+        if stress_mask is not None and self.training:
+            out = self.trunk.forward_stress(x, stress_mask, self.cfg.stress_k, self._stress_generator(x.device))
+        else:
+            out = self.trunk(x)
         patch_last = out["patch_last"]
         if self.feat_norm:
             out = {**out, "cls": F.normalize(out["cls"].float(), dim=-1)}

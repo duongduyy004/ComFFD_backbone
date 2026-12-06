@@ -485,3 +485,39 @@ def test_train_lora_ln_runs_three_opt_groups(cfg_tiny, tiny):
     assert [g["initial_lr"] for g in ck["optimizer"]["param_groups"]] == [1e-4, 1e-4, 2e-5]  # cosine giữ tỉ lệ lr
     assert ck["epoch"] == 2
     assert (d / "best.pt").exists()
+
+
+def test_draw_stress_mask_never_real_and_rng_neutral_at_zero():
+    labels = torch.tensor([0.0] * 50 + [1.0] * 50)
+    torch.manual_seed(0)
+    s0 = torch.get_rng_state()
+    assert not T.draw_stress_mask(labels, 0.0).any() and torch.equal(torch.get_rng_state(), s0)  # p=0: không đụng RNG
+    m = T.draw_stress_mask(labels, 1.0)
+    assert not m[:50].any() and m[50:].all()
+    frac = T.draw_stress_mask(torch.ones(2000), 0.5).float().mean()
+    assert abs(float(frac) - 0.5) < 0.05
+
+
+def test_real_rows_never_stressed_and_stressed_rows_zero_mask_weight(cfg_tiny, tiny, monkeypatch):
+    pairs, mw = [], []
+    orig_draw, orig_ml = T.draw_stress_mask, T.mask_loss
+
+    def spy_draw(labels, p):
+        m = orig_draw(labels, p)
+        pairs.append((labels.clone(), m.clone()))
+        return m
+
+    def spy_ml(logit, gt, w, lam):
+        mw.append(w.detach().clone().cpu())
+        return orig_ml(logit, gt, w, lam)
+
+    monkeypatch.setattr(T, "draw_stress_mask", spy_draw)
+    monkeypatch.setattr(T, "mask_loss", spy_ml)
+    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="a4b", peft="lora+ln", mask_loss=True, p_stress=1.0,
+                            stress_k=0.35, max_epochs=1)
+    run(c, tiny)
+    assert len(pairs) == len(mw) == 4
+    for (lab, sm), w in zip(pairs, mw):
+        assert not (sm & (lab == 0)).any() and sm.any()  # real không bao giờ bị stress
+        assert (w[sm] == 0).all()  # hàng bị stress: mask_w = 0
+        assert (w[~sm & (lab == 0)] == 1).all()

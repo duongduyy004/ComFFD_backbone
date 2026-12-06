@@ -348,3 +348,92 @@ def test_lora_ln_trainables_are_lora_plus_ln_plus_head(tiny):
     assert names == {n for n in names if "lora_" in n or n in ln or n.startswith("head.")}
     assert any("lora_" in n for n in names) and ln <= names and any(n.startswith("head.") for n in names)
     assert not Detector(cfg(peft="lora"), vision_config=tiny["vision_config"]).trunk.ln_param_names()
+
+
+# ---- Arm 4b: Selective Patch Stress (06/12/2026) ----
+def _trunk(tiny, peft="lora"):
+    t = LoraTrunk(**tiny, tap_layers=(), peft=peft)
+    return t.eval()
+
+
+def _gen(seed=0):
+    return torch.Generator().manual_seed(seed)
+
+
+def test_stress_off_equals_normal_forward(tiny):
+    for peft in ("lora", "lora+ln"):
+        t = _trunk(tiny, peft)
+        x = torch.randn(3, 3, 224, 224)
+        with torch.no_grad():
+            a, b = t(x), t.forward_stress(x, torch.zeros(3, dtype=torch.bool), 0.35, _gen())
+        assert set(b) == {"cls", "patch", "patch_last"} == set(a)
+        for k in ("cls", "patch_last"):
+            assert torch.allclose(a[k], b[k], atol=1e-5), (peft, k)
+
+
+def test_stress_changes_only_selected_rows(tiny):
+    t = _trunk(tiny)
+    x = torch.randn(4, 3, 224, 224)
+    sm = torch.tensor([True, False, True, False])
+    with torch.no_grad():
+        a, b = t(x), t.forward_stress(x, sm, 0.35, _gen())
+    for i in range(4):
+        same = torch.allclose(a["cls"][i], b["cls"][i], atol=1e-5) and torch.allclose(a["patch_last"][i], b["patch_last"][i], atol=1e-5)
+        assert same == (not sm[i]), i
+
+
+def test_stress_replaces_exactly_ceil_kN_top_patches(tiny):
+    import math
+
+    import torch.nn.functional as F
+
+    t = _trunk(tiny)
+    layer, _ = t._last_layer_and_post()
+    seen = []
+    layer.register_forward_pre_hook(lambda m, args: seen.append(args[0].detach().clone()))
+    x = torch.randn(3, 3, 224, 224)
+    sm = torch.tensor([True, False, True])
+    with torch.no_grad():
+        t(x)
+        t.forward_stress(x, sm, 0.35, _gen())
+    assert len(seen) == 3 and torch.equal(seen[0], seen[1])  # forward, rồi lượt nền của forward_stress, rồi lượt đã stress
+    h0, hs = seen[0], seen[2]
+    n = h0.shape[1] - 1
+    m = math.ceil(0.35 * n)
+    assert (hs[:, 0] == h0[:, 0]).all() and torch.equal(hs[1], h0[1])  # CLS và hàng không stress giữ nguyên
+    for i in (0, 2):
+        cos = F.cosine_similarity(h0[i, 1:], h0[i, :1], dim=-1)
+        want = set(cos.topk(m).indices.tolist())
+        changed = set((hs[i, 1:] != h0[i, 1:]).any(dim=-1).nonzero().flatten().tolist())
+        assert changed == want and len(changed) == m
+
+
+def test_stress_never_applied_in_eval(tiny, monkeypatch):
+    d = Detector(cfg(), vision_config=tiny["vision_config"]).eval()
+    monkeypatch.setattr(d.trunk, "forward_stress", lambda *a, **k: (_ for _ in ()).throw(AssertionError("stress ở eval")))
+    x = torch.randn(2, 3, 224, 224)
+    with torch.no_grad():
+        a, b = d(x), d(x, torch.ones(2, dtype=torch.bool))
+    assert torch.equal(a["logit"], b["logit"])
+
+
+def test_stress_returns_patch_last_and_mask_loss_runs(tiny):
+    from ffd.heads.mask import mask_loss
+
+    d = Detector(cfg(peft="lora+ln", mask_loss=True, p_stress=0.5), vision_config=tiny["vision_config"]).train()
+    x = torch.randn(4, 3, 224, 224)
+    sm = torch.tensor([True, False, True, False])
+    out = d(x, sm)
+    assert out["logit"].shape == (4,) and out["mask_logit"].shape == (4, 16, 16)
+    loss, _ = d.head.loss(out, {"L0": torch.tensor([1.0, 0.0, 1.0, 1.0])})
+    loss = loss + mask_loss(out["mask_logit"], torch.rand(4, 16, 16), (~sm).float(), 0.3)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for n, p in d.named_parameters() if "lora_" in n)
+    assert all(p.grad is not None for n, p in d.named_parameters() if n.startswith("mask_head."))
+
+
+def test_stress_generator_device_matches_input(tiny):
+    d = Detector(cfg(), vision_config=tiny["vision_config"])
+    x = torch.randn(1, 3, 224, 224)
+    g = d._stress_generator(x.device)
+    assert g.device == x.device and d._stress_generator(x.device) is g  # build từ x.device, dùng lại
