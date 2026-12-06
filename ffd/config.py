@@ -13,11 +13,13 @@ from typing import Literal
 
 import yaml
 
-# R0 raw (đối chứng), R1 raw_rep (raw + mọi rep). Không lọc, không cân bằng lại: preprocessing đã kiểm rep thấy được.
+# R0 raw (đối chứng), R1 raw_rep (raw + mọi rep, không lọc), R2 raw_rep_filt (như raw_rep nhưng lọc rep yếu theo
+# `data/augfilter.py`: r >= 0.75 và mask_frac_final >= median rep; thêm lại 06/12/2026 theo yêu cầu, tiêu chí lấy từ v1).
 # Seam (real ghép vùng từ frame lân cận, nhãn REAL) và arm raw_aug (raw + rep + seam) đã bỏ ngày 02/12/2026
 # (CompFFD/de_xuat_da_dang_fake_2026-12-02.md): ghép ảnh là chỉnh sửa nên không được mang nhãn REAL.
-ARMS = ("raw", "raw_rep")
-AUG_ARMS = ("raw_rep",)  # đọc manifest_aug
+ARMS = ("raw", "raw_rep", "raw_rep_filt")
+AUG_ARMS = ("raw_rep", "raw_rep_filt")  # đọc manifest_aug
+FILTER_ARMS = ("raw_rep_filt",)  # lọc rep trước khi train
 _PATH_FIELDS = ("data_root", "ckpt_root")
 _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # Không băm đường dẫn/worker/tên run (không ảnh hưởng kết quả). grad_checkpointing: không đổi phép toán,
@@ -34,7 +36,7 @@ SELECT_METRICS = ("auc", "bce")
 class TrainConfig:
     data_root: Path  # out_root của preprocessing (chứa manifest và ảnh)
     ckpt_root: Path = Path("checkpoints/clip")
-    arm: Literal["raw", "raw_rep"] = "raw"
+    arm: Literal["raw", "raw_rep", "raw_rep_filt"] = "raw"
     run_name: str | None = None  # None -> dùng arm
     seed: int = 0
     # Backbone: đổi bằng config (backbones/<backbone>/<peft>/config.yaml), không sửa code. Xem ffd/backbone.py.

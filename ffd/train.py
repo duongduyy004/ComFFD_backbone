@@ -44,6 +44,7 @@ import torch
 
 from . import metrics, progress
 from .config import AUG_ARMS, TrainConfig, run_name_of
+from .data.augfilter import arm_constants, check_arm_constants
 from .data.ffpp import frames
 from .data.trainset import TrainList
 from .data.transforms import eval_transform
@@ -270,6 +271,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         info = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
         if info.get("model_commit") != commit:
             raise ValueError(f"model_commit khác run cũ ({info.get('model_commit')} != {commit}); không resume")
+        check_arm_constants(cfg.arm, info, "không resume")
 
     ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q)  # tự gọi allow_read train/aug
     if not resume:  # ghi sau khi dựng model (commit HF đã resolve) và TrainList (aug_stats)
@@ -277,6 +279,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
                  "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
         if cfg.arm in AUG_ARMS:
             extra["aug_stats"] = ds.aug_stats
+            if arm_constants(cfg.arm):
+                extra["arm_constants"] = arm_constants(cfg.arm)
         write_run_info(d, cfg, extra)
     allow_read("train", "ffpp_val")
     val_df = frames(cfg.data_root, "ffpp", "val")

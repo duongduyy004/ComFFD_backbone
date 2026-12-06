@@ -16,7 +16,7 @@ def test_defaults(tmp_path):
     c = load_train_config(wr(tmp_path))
     assert (c.model_name, c.max_epochs, c.patience, c.p_jpeg, c.jpeg_q, c.arm) == \
         ("openai/clip-vit-base-patch16", 15, 5, 0.5, 95, "raw")
-    assert run_name_of(c) == "raw" and ARMS == ("raw", "raw_rep")
+    assert run_name_of(c) == "raw" and ARMS == ("raw", "raw_rep", "raw_rep_filt")
     assert isinstance(c.data_root, Path) and isinstance(c.ckpt_root, Path)
     assert c.ckpt_root == Path("checkpoints/clip") and c.lora_targets == ("q_proj", "v_proj")
     assert c.tap_layers == () and c.batch_size == 32 and c.seed == 0
@@ -60,11 +60,11 @@ def test_validation(tmp_path):
 
 def test_arms(tmp_path):
     from ffd.config import AUG_ARMS
-    assert AUG_ARMS == ("raw_rep",)
+    assert AUG_ARMS == ("raw_rep", "raw_rep_filt")
     for arm in ARMS:
         assert load_train_config(wr(tmp_path), {"arm": arm}).arm == arm
     # arm cũ đã gỡ: _filt (còn ở tag detector_v1), raw_aug (có seam, bỏ 02/12/2026)
-    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc", "raw_rep_filt"):
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc"):
         with pytest.raises(ValueError):
             load_train_config(wr(tmp_path), {"arm": old})
 

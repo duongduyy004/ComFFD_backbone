@@ -2,7 +2,8 @@
 
 - `raw`: ảnh raw train.
 - `raw_rep`: raw train + mọi ảnh rep của manifest_aug (nhãn 1). Ảnh raw được giữ nguyên: rep là cộng thêm.
-Không lọc, không cân bằng lại: preprocessing đã kiểm rep thấy được. Seam đã bỏ (02/12/2026; xem `ffpp.aug_frames`).
+- `raw_rep_filt`: như `raw_rep` nhưng rep qua `augfilter.filter_aug` (r >= 0.75, mask_frac_final >= median rep).
+Không cân bằng lại. Seam đã bỏ (02/12/2026; xem `ffpp.aug_frames`).
 Ảnh ở kích thước gốc của crop; transform resize về 224.
 Trạng thái: chưa chạy thử trên dữ liệu thật.
 """
@@ -13,15 +14,16 @@ import pandas as pd
 from torch.utils.data import Dataset
 
 from .. import io_utils
-from ..config import ARMS, AUG_ARMS
+from ..config import ARMS, AUG_ARMS, FILTER_ARMS
 from ..guards import LeakageError, allow_read
 from . import ffpp
+from .augfilter import filter_aug
 from .transforms import train_transform
 
 
 class TrainList(Dataset):
     """items: path, label, source ∈ {raw, rep}, video_id. Phần tử i -> {image, label, source, jpeg}.
-    `aug_stats`: số rep đã dùng; rỗng ở arm raw."""
+    `aug_stats`: số rep đã dùng (arm lọc thêm tau_m, số rep trước/sau lọc); rỗng ở arm raw."""
 
     def __init__(self, data_root, arm: str, seed: int, p_jpeg: float, jpeg_q: int):
         if arm not in ARMS:
@@ -38,6 +40,10 @@ class TrainList(Dataset):
             if bad:
                 raise LeakageError(f"manifest_aug có tid không thuộc train (ví dụ {bad[0]!r})")
             self.aug_stats["n_rep"] = int((aug.kind == "rep").sum())
+            if arm in FILTER_ARMS:
+                aug, fs = filter_aug(aug)
+                self.aug_stats.update(fs)
+                self.aug_stats["n_rep"] = fs["n_rep_kept"]
             parts.append(pd.DataFrame({"path": aug.path, "label": aug.label.astype(int), "source": aug.kind,
                                        "video_id": aug.video_id}))
         self.items = pd.concat(parts, ignore_index=True)

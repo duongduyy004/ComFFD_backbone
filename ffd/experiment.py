@@ -26,11 +26,14 @@ from pathlib import Path
 import pandas as pd
 
 from . import realfp, videoboot
-from .config import ARMS, AUG_ARMS, TrainConfig, config_hash
+from .config import AUG_ARMS, TrainConfig, config_hash
+from .data.augfilter import check_arm_constants
 from .data import ffpp as D
 from .data.ffpp import celebdf_dir
 from .evaluate import DATASETS, evaluate_run
 from .io_utils import write_json_atomic
+
+ARMS = ("raw", "raw_rep")  # arm của `main`; raw_rep_filt chạy lẻ bằng `train` (so sánh lẻ bằng videoboot/realfp)
 from .rundir import run_dir
 from .tables import write_text_atomic
 from .train import train
@@ -110,7 +113,9 @@ def check_run_data(cfg: TrainConfig) -> None:
     p = run_dir(cfg) / "run_info.json"
     if not p.exists():
         return
-    rec = json.loads(p.read_text(encoding="utf-8")).get("data_hashes") or {}
+    info = json.loads(p.read_text(encoding="utf-8"))
+    check_arm_constants(cfg.arm, info, "dùng ckpt_root mới")
+    rec = info.get("data_hashes") or {}
     now = D.data_hashes(cfg.data_root)
     aug_bad = cfg.arm in AUG_ARMS and (rec.get("manifest_sha256") or {}).get("aug") != now["manifest_sha256"]["aug"]
     if (rec.get("manifest_sha256") or {}).get("raw") != now["manifest_sha256"]["raw"] \

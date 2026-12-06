@@ -185,7 +185,7 @@ def test_aug_frames_rejects_bad_rows(data_root, tmp_path):
 
 
 def test_trainlist_rejects_old_arms(data_root):
-    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc", "raw_rep_filt"):
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc"):
         with pytest.raises(ValueError):
             TrainList(data_root, old, 0, 0.5, 95)
 
@@ -200,3 +200,26 @@ def test_train_transform_rng_unchanged():
         want = eval_transform(want[:, ::-1] if flip else want)
         x, j, f = train_transform(img, np.random.default_rng(seed), 0.5, 95)
         assert j is did and f is bool(flip) and torch.equal(x, want)
+
+
+def test_filter_aug_rule():
+    from ffd.data.augfilter import FILTER_MIN_R, arm_constants, filter_aug
+    aug = pd.DataFrame({"r": [0.5, 0.75, 1.0, 1.0, 0.9], "mask_frac_final": [0.5, 0.1, 0.2, 0.3, 0.4]})
+    kept, st = filter_aug(aug)  # median mask = 0.3 -> giữ r >= 0.75 và mask >= 0.3: dòng 3 và 4
+    assert st["tau_m"] == pytest.approx(0.3) and list(kept.mask_frac_final) == [0.3, 0.4]
+    assert (st["n_rep_before"], st["n_rep_kept"]) == (5, 2) and FILTER_MIN_R == 0.75
+    assert arm_constants("raw_rep") == {} and arm_constants("raw_rep_filt")["filter_min_r"] == 0.75
+    with pytest.raises(ValueError):
+        filter_aug(aug.iloc[0:0])
+    with pytest.raises(ValueError):
+        filter_aug(aug.assign(r=0.1))
+
+
+def test_trainlist_raw_rep_filt(data_root):
+    allow_read("train", "ffpp_train")
+    full = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    filt = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
+    n_raw = int((full.items.source == "raw").sum())
+    assert int((filt.items.source == "raw").sum()) == n_raw  # raw giữ nguyên
+    assert 0 < filt.aug_stats["n_rep"] < full.aug_stats["n_rep"] and set(filt.items.source) == {"raw", "rep"}
+    assert filt.aug_stats["n_rep_before"] == full.aug_stats["n_rep"]

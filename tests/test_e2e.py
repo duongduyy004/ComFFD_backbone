@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("torch")
 
 from ffd import cli, experiment, progress  # noqa: E402
-from ffd.config import ARMS  # noqa: E402
+from ffd.experiment import ARMS  # noqa: E402  (arm của main)
 
 
 def test_e2e_tiny(data_root, tiny, tmp_path, monkeypatch, capsys):

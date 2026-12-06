@@ -10,7 +10,8 @@ import pytest
 pytest.importorskip("torch")
 
 from ffd import experiment as X  # noqa: E402
-from ffd.config import ARMS, TrainConfig  # noqa: E402
+from ffd.config import TrainConfig  # noqa: E402
+from ffd.experiment import ARMS  # noqa: E402  (arm của main)
 from ffd.data.ffpp import frames  # noqa: E402
 from ffd.rundir import write_run_info  # noqa: E402
 

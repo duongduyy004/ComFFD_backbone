@@ -2,19 +2,20 @@
 
 Backbone chọn bằng config, không sửa code: mỗi backbone là một thư mục `backbones/<backbone>/`, bên trong mỗi kiểu fine-tune một thư mục con `lora/`, `ln/` (xem mục Backbone). Mặc định CLIP ViT-B/16, LoRA.
 
-So sánh hai arm huấn luyện trên FF++ (`ffd.config.ARMS`, thứ tự cố định):
+Các arm huấn luyện trên FF++ (`ffd.config.ARMS`). `main` chỉ chạy `raw` và `raw_rep`; `raw_rep_filt` chạy lẻ bằng `train`:
 
 | run | arm | dữ liệu train |
 |---|---|---|
 | R0 | `raw` | ảnh raw train (đối chứng) |
 | R1 | `raw_rep` | raw train + mọi ảnh tăng cường `rep` (nhãn 1) của preprocessing; rep là **cộng thêm**, không thay ảnh raw |
+| R2 | `raw_rep_filt` | như `raw_rep` nhưng chỉ giữ rep có `r >= 0.75` và `mask_frac_final >=` median `mask_frac_final` của mọi rep (`ffd/data/augfilter.py`, tiêu chí lấy từ v1; thêm 06/12/2026, exploratory). Không cân bằng lại. Hằng số lọc ghi vào `run_info.json` (`arm_constants`), run cũ khác hằng số thì không resume |
 
 **Seam đã bỏ (02/12/2026)**, cùng arm `raw_aug` (raw + rep + seam): seam là real ghép vùng từ frame lân cận, mà ghép
 ảnh là chỉnh sửa nên không được mang nhãn REAL (`../de_xuat_da_dang_fake_2026-12-02.md`). Manifest v2 sinh trước ngày
 đó còn dòng `kind = seam`: `ffd.data.ffpp.aug_frames` bỏ các dòng này, nên chúng không bao giờ vào train.
-Không lọc, không cân bằng lại ở detector: preprocessing đã kiểm rep thấy được. Đánh giá trên FF++ val, FF++ test và Celeb-DF; so sánh mức video và tiêu chí ghi trước ở
+`raw` và `raw_rep` không lọc, không cân bằng lại (preprocessing đã kiểm rep thấy được). Đánh giá trên FF++ val, FF++ test và Celeb-DF; so sánh mức video và tiêu chí ghi trước ở
 `../ke_hoach_run_v2_2026-11-26.md`. Bản detector trước (dữ liệu PNG 224, arm `raw_aug_filt`, `raw_aug_filt_loc`,
-`raw_rep_filt`, lệnh `compare`) giữ ở tag `detector_v1`.
+lệnh `compare`) giữ ở tag `detector_v1`.
 Trạng thái: code mới chạy test CPU (CLIP và DINOv2 tí hon, dữ liệu tổng hợp MINH HỌA); **chưa chạy thử trên GPU**.
 
 ## Cài đặt
