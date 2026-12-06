@@ -8,6 +8,7 @@ seam bị bỏ (02/12/2026). Detector phải bỏ qua các dòng đó; `legacy_s
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -96,7 +97,8 @@ def _write_blend(ffpp: Path, aug: list, hw_of: dict) -> None:
         man[col] = new
     man.to_parquet(ffpp / "manifest_aug_blend.parquet", index=False)
     (ffpp / "rep_blend_report.json").write_text(json.dumps({
-        "MINH_HOA": True, "n_rep_before_filter": fs["n_rep_before"], "tau_m": fs["tau_m"], "n_rep": fs["n_rep_kept"],
+        "MINH_HOA": True, "manifest_aug_sha256": hashlib.sha256((ffpp / "manifest_aug.parquet").read_bytes()).hexdigest(),
+        "n_rep_before_filter": fs["n_rep_before"], "tau_m": fs["tau_m"], "n_rep": fs["n_rep_kept"],
         "n_rep_before_blend_drop": fs["n_rep_kept"], "n_rep_after_blend_drop": len(man),
         "drops": {"small_area": 1}}), encoding="utf-8")
 

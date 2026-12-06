@@ -360,3 +360,33 @@ def test_dataset_mask_weights(data_root):
     assert fake["mask_w"] == 0.0 and fake["mask"].abs().sum() == 0  # FF++ fake không có mask: không tính loss mask
     assert rep["mask_w"] == 1.0 and rep["mask"].sum() > 0 and 0 <= float(rep["mask"].min()) <= float(rep["mask"].max()) <= 1
     assert "mask" not in TrainList(data_root, "raw_rep", 0, 0.5, 95)[0]  # mặc định không đọc mask
+
+
+# ---- sau review cuối: ràng buộc manifest blend với nguồn ----
+def _blend_copy(blend_root, tmp_path):
+    return _copy(blend_root, tmp_path / "bc")
+
+
+def test_blend_manifest_must_match_current_manifest_aug(blend_root, tmp_path):
+    root = _blend_copy(blend_root, tmp_path)
+    p = root / "ffpp" / "manifest_aug.parquet"
+    m = pd.read_parquet(p)
+    m.loc[m.index[0], "r"] = 0.123  # manifest_aug dựng lại sau khi build blend
+    m.to_parquet(p, index=False)
+    with pytest.raises(ValueError, match="manifest_aug.*build_rep_blend"):
+        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
+
+
+def test_blend_manifest_row_count_must_match_report(blend_root, tmp_path):
+    root = _blend_copy(blend_root, tmp_path)
+    p = root / "ffpp" / "manifest_aug_blend.parquet"
+    pd.read_parquet(p).iloc[:-1].to_parquet(p, index=False)  # builder chết giữa chừng / file bị sửa
+    with pytest.raises(ValueError, match="n_rep_after_blend_drop"):
+        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
+
+
+def test_blend_report_missing_gives_clear_error(blend_root, tmp_path):
+    root = _blend_copy(blend_root, tmp_path)
+    (root / "ffpp" / "rep_blend_report.json").unlink()
+    with pytest.raises(FileNotFoundError, match="build_rep_blend"):
+        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)

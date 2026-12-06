@@ -10,6 +10,7 @@ Trạng thái: chưa chạy thử trên dữ liệu thật.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -55,7 +56,7 @@ class TrainList(Dataset):
                 raise LeakageError(f"manifest_aug có tid không thuộc train (ví dụ {bad[0]!r})")
             self.aug_stats["n_rep"] = int((aug.kind == "rep").sum())
             if blend:  # đã lọc ở builder (cùng filter_aug như Arm 0): không lọc lại, số liệu lọc đọc từ báo cáo
-                rep = json.loads((Path(data_root) / "ffpp" / "rep_blend_report.json").read_text(encoding="utf-8"))
+                rep = self._blend_report(data_root, len(aug))
                 n_rep_before_blend_drop = int(rep["n_rep_before_blend_drop"])
                 self.aug_stats.update(n_rep_before_filter=int(rep["n_rep_before_filter"]), tau_m=float(rep["tau_m"]),
                                       n_rep_before_blend_drop=n_rep_before_blend_drop)
@@ -85,6 +86,25 @@ class TrainList(Dataset):
         # N của Arm 0 (raw + rep đã lọc), dùng chia số batch/epoch: blend có thể bỏ vài dòng diện tích nhỏ
         self.n_arm0 = len(self.items) + (0 if n_rep_before_blend_drop is None else n_rep_before_blend_drop - n_rep_used)
         self._paths = list(self.items.path)
+
+    @staticmethod
+    def _blend_report(data_root, n_rows: int) -> dict:
+        """Đọc rep_blend_report.json và đối chiếu: manifest_aug hiện tại phải trùng bản builder đã dùng (sha256), số
+        dòng manifest blend phải bằng n_rep_after_blend_drop. Lệch -> ValueError nêu cách dựng lại."""
+        ff = Path(data_root) / "ffpp"
+        rp = ff / "rep_blend_report.json"
+        if not rp.exists():
+            raise FileNotFoundError(f"Không thấy {rp}: manifest_aug_blend chưa dựng xong. Chạy lại "
+                                    "python build_rep_blend.py <out_root> --write (trong preprocessing/)")
+        rep = json.loads(rp.read_text(encoding="utf-8"))
+        want = rep.get("manifest_aug_sha256")
+        have = hashlib.sha256((ff / "manifest_aug.parquet").read_bytes()).hexdigest()
+        if want is not None and want != have:
+            raise ValueError("manifest_aug.parquet đã đổi từ lúc dựng manifest_aug_blend; chạy lại build_rep_blend.py --write")
+        if int(rep["n_rep_after_blend_drop"]) != n_rows:
+            raise ValueError(f"manifest_aug_blend có {n_rows} dòng, báo cáo ghi n_rep_after_blend_drop="
+                             f"{rep['n_rep_after_blend_drop']}; chạy lại build_rep_blend.py --write")
+        return rep
 
     def set_epoch(self, e: int) -> None:
         self.epoch = int(e)
