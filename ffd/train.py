@@ -25,7 +25,7 @@ Quy ước:
 - Tốc độ (08/12/2026, khóa ngoài config_hash, ghi vào run_info): `compile` -> `compile_trunk` (torch.compile tại chỗ,
   checkpoint không đổi); `eval_batch_size` -> batch khi chấm val mỗi epoch (None = batch_size). Biến môi trường
   `FFD_COMPILE_BACKEND` (mặc định inductor) chỉ để test CPU dùng aot_eager.
-- run_info có `aug_stats` (số rep dùng để train) và `arm_constants` (hằng số lọc rep).
+- run_info của arm raw_rep, raw_rep_filt có `aug_stats` (số rep dùng để train); raw_rep_filt thêm `arm_constants`.
 Trạng thái: chưa chạy thử trên GPU (chỉ test CPU với CLIP tí hon ngẫu nhiên).
 """
 from __future__ import annotations
@@ -47,7 +47,7 @@ import torch
 
 from . import metrics, progress
 from .backbone import cast_frozen_bf16
-from .config import TrainConfig, run_name_of
+from .config import AUG_ARMS, TrainConfig, run_name_of
 from .data.augfilter import arm_constants, check_arm_constants
 from .data.ffpp import frames
 from .data.trainset import TrainList
@@ -66,6 +66,7 @@ LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
 TOL = 1e-4
 SYNC_EVERY = 25    # trên CUDA chỉ đồng bộ kiểm NaN / cập nhật tqdm mỗi N bước thay vì chặn GPU mọi bước
 BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32 (Arm 1+)
+BALANCED_RAW_QUOTA = {"real": 0.5, "fake": 0.5}  # 16/16 ở batch 32 (arm="raw", sampler="balanced")
 
 
 def enable_cuda_fast_paths(device) -> None:
@@ -400,8 +401,10 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
                  "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
                  "compile": cfg.compile, "eval_batch_size": val_bs}
-        extra["aug_stats"] = ds.aug_stats
-        extra["arm_constants"] = arm_constants(cfg.arm)
+        if cfg.arm in AUG_ARMS:
+            extra["aug_stats"] = ds.aug_stats
+            if arm_constants(cfg.arm):
+                extra["arm_constants"] = arm_constants(cfg.arm)
         write_run_info(d, cfg, extra)
     allow_read("train", "ffpp_val")
     val_df = frames(cfg.data_root, "ffpp", "val")
@@ -412,9 +415,10 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     if n == 0:
         raise ValueError("Tập train rỗng")
     if cfg.sampler == "balanced":
-        # Số batch/epoch = Arm 0 (raw + rep đã lọc) để bước tối ưu, cosine, patience khớp
+        # Số batch/epoch = Arm 0 (raw + rep đã lọc; hoặc raw với arm="raw") để bước tối ưu, cosine, patience khớp
         groups = np.where(labels == 0, "real", np.where(sources == "rep", "rep", "fake"))
-        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, BALANCED_QUOTA,
+        quota = BALANCED_RAW_QUOTA if cfg.arm == "raw" else BALANCED_QUOTA
+        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, quota,
                                             math.ceil(ds.n_arm0 / cfg.batch_size))
     else:
         sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)

@@ -135,9 +135,25 @@ def test_all_arm_yamls_load_and_chain():
         assert required <= diff <= allowed, (name, sorted(diff))
         assert cur.run_name == name and cur.arm == "raw_rep_filt"
     assert len({config_hash(c) for c in cfgs}) == len(cfgs)  # Arm 0-4 có hash khác nhau
-    # raw.yaml, raw_rep.yaml (baseline StrongAug arm raw/raw_rep) đã gỡ 09/12/2026: chỉ còn config.yaml + Arm 1-4
-    root = _arm_cfgs()[0]
-    assert {p.stem for p in root.glob("*.yaml")} == {"config", *ARM_YAMLS}
+    root = _arm_cfgs()[0]  # config.yaml + đối chứng raw, raw_rep + Arm 1-4
+    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", *ARM_YAMLS}
+
+
+def test_strong_aug_baseline_yamls_load():
+    from pathlib import Path
+
+    from ffd.config import config_hash, load_train_config
+
+    root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
+    want = {"raw": ("raw", "balanced"), "raw_rep": ("raw_rep", "balanced")}
+    cfgs = []
+    for name, (arm, sampler) in want.items():
+        c = load_train_config(root / f"{name}.yaml")
+        assert c.run_name == name and c.arm == arm and c.sampler == sampler and c.strong_aug is True
+        cfgs.append(c)
+    assert config_hash(cfgs[0]) == "a1031788ec1f" and config_hash(cfgs[1]) == "f165a0967345"  # = trước 09/12/2026
+    arm1 = load_train_config(root / "raw_rep_filt.yaml")
+    assert len({config_hash(c) for c in [*cfgs, arm1]}) == len(cfgs) + 1
 
 
 def test_readme_lists_arm_commands():

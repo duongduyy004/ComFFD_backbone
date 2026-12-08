@@ -17,7 +17,7 @@ def test_defaults(tmp_path):
     c = load_train_config(wr(tmp_path))
     assert (c.model_name, c.max_epochs, c.patience, c.p_jpeg, c.jpeg_q, c.arm) == \
         ("openai/clip-vit-base-patch16", 15, 5, 0.5, 95, "raw_rep_filt")
-    assert run_name_of(c) == "raw_rep_filt" and ARMS == ("raw_rep_filt",)
+    assert run_name_of(c) == "raw_rep_filt" and ARMS == ("raw", "raw_rep", "raw_rep_filt")
     assert isinstance(c.data_root, Path) and isinstance(c.ckpt_root, Path)
     assert c.ckpt_root == Path("checkpoints/clip") and c.lora_targets == ("q_proj", "v_proj")
     assert c.tap_layers == () and c.batch_size == 32 and c.seed == 0
@@ -61,11 +61,11 @@ def test_validation(tmp_path):
 
 def test_arms(tmp_path):
     import ffd.config as C
-    assert not hasattr(C, "AUG_ARMS") and not hasattr(C, "FILTER_ARMS")  # gỡ 09/12/2026: chỉ còn một arm
+    assert C.AUG_ARMS == ("raw_rep", "raw_rep_filt") and C.FILTER_ARMS == ("raw_rep_filt",)
     for arm in ARMS:
         assert load_train_config(wr(tmp_path), {"arm": arm}).arm == arm
-    # arm cũ đã gỡ: _filt (còn ở tag detector_v1), raw_aug (có seam, bỏ 02/12/2026), raw/raw_rep (R0/R1, 09/12/2026)
-    for old in ("raw", "raw_rep", "raw_aug", "raw_aug_filt", "raw_aug_filt_loc"):
+    # arm cũ đã gỡ: _filt (còn ở tag detector_v1), raw_aug (có seam, bỏ 02/12/2026)
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc"):
         with pytest.raises(ValueError):
             load_train_config(wr(tmp_path), {"arm": old})
 
@@ -203,7 +203,7 @@ def test_removed_keys_default_values_accepted_and_dropped(tmp_path):
 
 
 def test_removed_keys_other_values_rejected(tmp_path):
-    for kv in ({"feat_norm": True}, {"select_metric": "bce"}, {"peft": "ln"}, {"arm": "raw"}, {"arm": "raw_rep"}):
+    for kv in ({"feat_norm": True}, {"select_metric": "bce"}, {"peft": "ln"}):
         with pytest.raises(ValueError):
             load_train_config(wr(tmp_path), kv)
     with pytest.raises(ValueError, match="feat_norm"):

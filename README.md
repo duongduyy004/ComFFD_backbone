@@ -3,11 +3,12 @@
 Code train/eval cho các arm trong `../ablation_arms_design.md`. Mọi arm train trên cùng tập `raw_rep_filt`: ảnh raw
 FF++ train cộng ảnh tăng cường `rep` (nhãn 1) đã lọc, chỉ giữ rep có `r >= 0.75` và `mask_frac_final >=` median của
 mọi rep (`ffd/data/augfilter.py`). Hằng số lọc ghi vào `run_info.json` (`arm_constants`); run cũ có hằng số khác thì
-không resume. Arm 1–4 khác nhau ở các khóa config; Arm 5 là hậu xử lý (`calib`). Đánh giá trên FF++ val, FF++ test,
-Celeb-DF.
+không resume. Arm 1–4 khác nhau ở các khóa config; Arm 5 là hậu xử lý (`calib`). Hai đối chứng cùng `sampler: balanced`
+và `strong_aug: true`: `raw` (chỉ raw train, batch 16 real/16 fake) và `raw_rep` (raw + mọi rep không lọc, batch
+16/8/8, `rep_label: 0.9`). Đánh giá trên FF++ val, FF++ test, Celeb-DF.
 
 Đã gỡ ngày 09/12/2026 (vẫn còn trong lịch sử git, commit `0d0de57`):
-- arm `raw`, `raw_rep` và lệnh `main` (R0/R1 + videoboot + realfp + summary);
+- lệnh `main` (R0/R1 + videoboot + realfp + summary); arm `raw`, `raw_rep` vẫn giữ làm đối chứng;
 - `diagnose`, `lora-scale`, cache đặc trưng + probe (`ffd.features`, `ffd.probe`);
 - peft `ln` thuần, `feat_norm`, `select_metric: bce`, config ViT-B `ln/`.
 
@@ -44,6 +45,7 @@ backbones/
   clip_vit_l14/          openai/clip-vit-large-patch14 (dùng cho Arm 0–5)
     lora/
       config.yaml                 config gốc (backbone + train + máy)
+      raw.yaml, raw_rep.yaml      đối chứng (balanced + StrongAug)
       raw_rep_filt*.yaml          một YAML mỗi arm, xem bảng dưới
       checkpoints/                ckpt_root (nội dung không lên git)
   clip_vit_b16/lora/     ViT-B/16 (chỉ để thử nhanh)
@@ -55,6 +57,8 @@ preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm `--set da
 
 | Arm | YAML (`backbones/clip_vit_l14/lora/`) | Khóa mới so với arm trước |
 |---|---|---|
+| đối chứng | `raw.yaml` | `arm: raw`, `sampler: balanced` (16/16), `strong_aug: true` |
+| đối chứng | `raw_rep.yaml` | `arm: raw_rep` (mọi rep, không lọc), `sampler: balanced` (16/8/8), `rep_label: 0.9`, `strong_aug: true` |
 | 1 | `raw_rep_filt.yaml` | `sampler: balanced` (batch 16/8/8, độ dài epoch = Arm 0), `rep_label: 0.9`, `strong_aug: true` |
 | 2 | `raw_rep_filt_blend.yaml` | `aug_manifest: manifest_aug_blend` (rep dựng lại bằng `preprocessing/build_rep_blend.py`) |
 | 3 | `raw_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ khi inference) |
@@ -125,7 +129,7 @@ Mỗi epoch in một dòng (stderr). Sau eval in bảng `dataset, n_frames, ACC,
 ## Thư mục run `<ckpt_root>/<run_name>`
 
 - `run_info.json`: config đầy đủ, `config_hash`, `model_commit`, phiên bản thư viện, GPU, sha256 dữ liệu,
-  `aug_stats`, `arm_constants`, `compile`, `eval_batch_size`.
+  `compile`, `eval_batch_size`; `aug_stats` (arm `raw_rep`, `raw_rep_filt`), `arm_constants` (`raw_rep_filt`).
 - `train_log.csv`: mỗi epoch một dòng. Cột: `epoch, step, train_loss, lr, val_auc_frame, val_bce, val_acc,
   val_precision, val_recall, val_f1, frac_real, frac_rep, frac_jpeg, seconds, data_seconds, val_seconds`. Chỉ số val
   dùng ngưỡng logit >= 0, chỉ để theo dõi. `frac_jpeg` để trống khi `strong_aug`.
@@ -135,7 +139,7 @@ Mỗi epoch in một dòng (stderr). Sau eval in bảng `dataset, n_frames, ACC,
 
 `result.json`:
 - `arm`, `config` (model, commit, lr, LoRA, `peft`, các khóa Arm 1–4, sha256 dữ liệu), `best_epoch`, `epochs_run`,
-  `stopped_early`, `total_steps`, `aug_stats`.
+  `stopped_early`, `total_steps`, `aug_stats` (trừ arm `raw`).
 - Mỗi dataset (`val`, `ffpp_test`, `celebdf`): `auc` (frame, lớp dương = fake), `auc_ci95` (bootstrap 2000, seed 0),
   `acc`, `f1`, `recall`, `precision`, `confusion_matrix` (ngưỡng xác suất 0.5), `n_frames`, `n_videos`,
   `n_videos_dropped`, `auc_video`. `ffpp_test` thêm `auc_per_method`. Thiếu Celeb-DF thì `{"skipped": ...}`.

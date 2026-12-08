@@ -15,9 +15,12 @@ import yaml
 
 # Arm 0-5 (CompFFD/ablation_arms_design.md) đều trên tập raw_rep_filt: raw train + rep đã lọc theo `data/augfilter.py`
 # (r >= 0.75, mask_frac_final >= median rep); Arm 1-4 khác nhau ở các khóa sampler/rep_label/strong_aug/aug_manifest/
-# mask_loss/peft/p_stress, Arm 5 là hậu xử lý (`ffd.calib`). Arm raw, raw_rep (R0/R1 cũ), peft "ln" thuần, feat_norm,
-# select_metric "bce" đã gỡ ngày 09/12/2026.
-ARMS = ("raw_rep_filt",)
+# mask_loss/peft/p_stress, Arm 5 là hậu xử lý (`ffd.calib`). Đối chứng (raw.yaml, raw_rep.yaml; balanced + StrongAug):
+# `raw` = chỉ raw train, `raw_rep` = raw + mọi rep không lọc. Peft "ln" thuần, feat_norm, select_metric "bce" đã gỡ
+# ngày 09/12/2026.
+ARMS = ("raw", "raw_rep", "raw_rep_filt")
+AUG_ARMS = ("raw_rep", "raw_rep_filt")  # đọc manifest_aug
+FILTER_ARMS = ("raw_rep_filt",)  # lọc rep trước khi train
 _PATH_FIELDS = ("data_root", "ckpt_root")
 _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # Không băm đường dẫn/worker/tên run (không ảnh hưởng kết quả). grad_checkpointing: không đổi phép toán,
@@ -43,7 +46,7 @@ REMOVED_KEYS = {"feat_norm": False, "select_metric": "auc"}
 class TrainConfig:
     data_root: Path  # out_root của preprocessing (chứa manifest và ảnh)
     ckpt_root: Path = Path("checkpoints/clip")
-    arm: Literal["raw_rep_filt"] = "raw_rep_filt"
+    arm: Literal["raw", "raw_rep", "raw_rep_filt"] = "raw_rep_filt"
     run_name: str | None = None  # None -> dùng arm
     seed: int = 0
     # Backbone: đổi bằng config (backbones/<backbone>/<peft>/config.yaml), không sửa code. Xem ffd/backbone.py.

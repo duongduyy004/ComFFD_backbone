@@ -165,6 +165,19 @@ def test_arm_items_and_stats(data_root):
     assert set(t[0]) == set(t[len(t) - 1]) == {"image", "label", "source", "jpeg", "target", "weight"}
 
 
+def test_raw_and_raw_rep_items(data_root):
+    """Đối chứng: raw = chỉ ảnh raw train (không aug_stats); raw_rep = raw + MỌI rep (không lọc: 16 > 8 của filt)."""
+    raw = TrainList(data_root, "raw", 0, 0.5, 95)
+    assert set(raw.items.source) == {"raw"} and len(raw) == len(frames(data_root, "ffpp", "train")) == 96
+    assert raw.aug_stats == {}
+    rep = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    assert rep.aug_stats == {"n_rep": 16} and int((rep.items.source == "rep").sum()) == 16 and len(rep) == 112
+    filt = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
+    assert set(filt.items.path[filt.items.source == "rep"]) < set(rep.items.path[rep.items.source == "rep"])
+    with pytest.raises(ValueError, match="manifest_aug_blend"):
+        TrainList(data_root, "raw_rep", 0, 0.5, 95, aug_manifest="manifest_aug_blend")
+
+
 def test_legacy_seam_rows_never_used(data_root, tmp_path):
     """Manifest v2 cũ còn dòng seam (nhãn 0): aug_frames bỏ chúng; tập rep giống hệt manifest mới chỉ có rep."""
     from synth_ffpp import make_data_root
@@ -194,7 +207,7 @@ def test_aug_frames_rejects_bad_rows(data_root, tmp_path):
 
 
 def test_trainlist_rejects_old_arms(data_root):
-    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc", "raw", "raw_rep"):  # raw, raw_rep gỡ 09/12/2026
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc"):
         with pytest.raises(ValueError, match="raw_rep_filt"):
             TrainList(data_root, old, 0, 0.5, 95)
 
@@ -218,8 +231,9 @@ def test_filter_aug_rule():
     assert st["tau_m"] == pytest.approx(0.3) and list(kept.mask_frac_final) == [0.3, 0.4]
     assert (st["n_rep_before"], st["n_rep_kept"]) == (5, 2) and FILTER_MIN_R == 0.75
     assert arm_constants("raw_rep_filt") == {"filter_min_r": 0.75, "filter_mask": "median_rep"}
+    assert arm_constants("raw") == arm_constants("raw_rep") == {}  # arm không lọc
     with pytest.raises(ValueError):
-        arm_constants("raw_rep")  # arm đã gỡ
+        arm_constants("raw_aug")  # arm đã gỡ
     with pytest.raises(ValueError):
         filter_aug(aug.iloc[0:0])
     with pytest.raises(ValueError):

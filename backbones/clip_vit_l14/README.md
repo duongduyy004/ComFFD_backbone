@@ -10,6 +10,8 @@
 
 | Arm | YAML | Điểm khác biệt |
 |---|---|---|
+| đối chứng | `raw.yaml` | chỉ raw train + balanced 16/16 + StrongAug |
+| đối chứng | `raw_rep.yaml` | raw + mọi rep chưa lọc + balanced 16/8/8 + `rep_label: 0.9` + StrongAug |
 | 0 | `config.yaml` | raw + rep đã lọc, sampler `epoch`, nhãn cứng, không StrongAug |
 | 1 | `raw_rep_filt.yaml` | balanced 16/8/8 + `rep_label: 0.9` + StrongAug |
 | 2 | `raw_rep_filt_blend.yaml` | + `aug_manifest: manifest_aug_blend` (cần `preprocessing/build_rep_blend.py --write` trước) |
