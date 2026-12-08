@@ -29,7 +29,7 @@ from .data import ffpp as D
 from .guards import allow_read
 from .io_utils import write_json_atomic, write_parquet_atomic
 from .model import Detector
-from .train import enable_cuda_fast_paths, score_frames
+from .train import score_frames
 
 DATASETS = ("val", "ffpp_test", "celebdf")
 _GUARD = {"val": "ffpp_val", "ffpp_test": "ffpp_test", "celebdf": "celebdf"}
@@ -94,7 +94,6 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
         raise ValueError("celebdf/manifest.parquet khác lúc train; không chấm điểm")
 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    enable_cuda_fast_paths(device)
     bs = int(batch_size) if batch_size is not None else (cfg.eval_batch_size or 32)  # mặc định 32 như trước 08/12/2026
     # Seed như train() trước khi dựng model: với vision_config ngẫu nhiên (test) phần đóng băng phải tái tạo y hệt.
     torch.manual_seed(cfg.seed)

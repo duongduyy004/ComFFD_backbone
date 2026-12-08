@@ -69,13 +69,6 @@ BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32
 BALANCED_RAW_QUOTA = {"real": 0.5, "fake": 0.5}  # 16/16 ở batch 32 (arm="raw", sampler="balanced")
 
 
-def enable_cuda_fast_paths(device) -> None:
-    """Bật cuDNN benchmark (ảnh cố định 224x224) trên CUDA. KHÔNG bật TF32 cho matmul: trunk đã chạy bf16 dưới
-    autocast, TF32 chỉ tác động lên head/mask head vốn cố ý tính fp32 -> đổi logit so với run cũ (08/12/2026)."""
-    if torch.device(device).type == "cuda":
-        torch.backends.cudnn.benchmark = True
-
-
 def effective_eval_bs(cfg: TrainConfig, device=None) -> int:
     """Batch chấm val mỗi epoch: eval_batch_size nếu đặt, không thì batch_size (như trước 08/12/2026)."""
     return int(cfg.eval_batch_size) if cfg.eval_batch_size is not None else cfg.batch_size
@@ -371,7 +364,6 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     if not has_cuda and not allow_cpu:
         raise RuntimeError("Không có CUDA: train cần GPU (allow_cpu=True chỉ dành cho test).")
     device = torch.device(device or ("cuda" if has_cuda else "cpu"))
-    enable_cuda_fast_paths(device)
 
     d = prepare_run_dir(cfg, resume=resume, force=force)
     if resume and not (d / "last.pt").exists():

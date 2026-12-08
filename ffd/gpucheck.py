@@ -10,7 +10,7 @@ A. Backbone thật theo config, ảnh ngẫu nhiên cố định (không cần d
       vẫn phải có hiệu lực ở nhánh mới).
    A3 mask_loss mới so bản cũ trên tensor CUDA (kể cả ca không mẫu nào w > 0).
    A4 quỹ đạo K bước tối ưu theo đúng vòng train (loss head, stress, loss mask nếu config bật), các biến thể:
-      ref, ref2 (nền nhiễu), cast_only, new (cast + fused AdamW + cudnn.benchmark + code mới), compile (nếu --compile).
+      ref, ref2 (nền nhiễu), cast_only, new (cast + fused AdamW + code mới), compile (nếu --compile).
       So: loss từng bước, tham số train cuối (sai khác tương đối), logit eval lúc đầu và cuối.
 B. End-to-end train() + evaluate_run() trên CUDA với CLIP tí hon và data_root tổng hợp (MINH HỌA, tests/synth_ffpp):
    cây code tham chiếu lấy bằng `git archive <ref>` (mặc định 4f10793, commit ngay trước các thay đổi), chạy 2 lần
@@ -49,6 +49,7 @@ REPO = Path(__file__).resolve().parents[1]
 VISION_CONFIG = None  # chỉ test CPU: CLIPVisionConfig tí hon thay backbone thật
 DEFAULT_REF = "4f10793"
 NOISE_K = 3.0
+_DISCRETE_LOG_COLS = ("val_auc_frame", "val_acc", "val_precision", "val_recall", "val_f1")
 
 
 # ---------------------------------------------------------------- bản cũ (trước 08/12/2026), chép nguyên văn
@@ -145,17 +146,17 @@ class Report:
 
 
 # ---------------------------------------------------------------- A: backbone thật
-VARIANTS = {  # cast: cast_frozen_bf16; fused: AdamW fused; bench: cudnn.benchmark; new: code mới; compiled
-    "ref": dict(cast=False, fused=False, bench=False, new=False, compiled=False),
-    "ref2": dict(cast=False, fused=False, bench=False, new=False, compiled=False),
-    "cast_only": dict(cast=True, fused=False, bench=False, new=False, compiled=False),
-    "new": dict(cast=True, fused=True, bench=True, new=True, compiled=False),
-    "compile": dict(cast=True, fused=True, bench=True, new=True, compiled=True),
+VARIANTS = {  # cast: cast_frozen_bf16; fused: AdamW fused; new: code mới; compiled
+    "ref": dict(cast=False, fused=False, new=False, compiled=False),
+    "ref2": dict(cast=False, fused=False, new=False, compiled=False),
+    "cast_only": dict(cast=True, fused=False, new=False, compiled=False),
+    "new": dict(cast=True, fused=True, new=True, compiled=False),
+    "compile": dict(cast=True, fused=True, new=True, compiled=True),
 }
 
 
 def _build(cfg: TrainConfig, device, v: dict):
-    torch.backends.cudnn.benchmark = v["bench"]
+    torch.backends.cudnn.benchmark = False  # mặc định PyTorch; code train không bật (09/12/2026)
     torch.backends.cuda.matmul.allow_tf32 = False  # mặc định PyTorch; code mới cũng không bật
     torch.manual_seed(cfg.seed)
     model = Detector(cfg, vision_config=VISION_CONFIG).to(device)
@@ -336,7 +337,7 @@ def check_real(cfg: TrainConfig, steps: int, with_compile: bool, rep: Report, de
         if n not in runs or base not in runs:
             continue
         a, b = runs[base], runs[n]
-        tol0 = atol["logit0"] if n == "cast_only" else 1e-2  # cast_only: phải trùng (cùng thuật toán cuDNN)
+        tol0 = atol["logit0"] if n != "compile" else 1e-2  # không compile: cùng kernel -> phải trùng từng bit
         rep.check(f"A4 {n} vs {base}: logit eval lúc khởi tạo", _maxabs(a["logit0"], b["logit0"]), noise["logit0"],
                   tol0)
         rep.check(f"A4 {n} vs {base}: loss {steps} bước", _maxabs(a["losses"], b["losses"]), noise["losses"],
@@ -436,7 +437,7 @@ def check_e2e(work: Path, ref: str, rep: Report) -> dict:
         shutil.rmtree(work)
     sys.path.insert(0, str(REPO / "tests"))
     try:
-        from synth_ffpp import METHODS, N_FRAMES, N_TID, make_data_root
+        from synth_ffpp import make_data_root
     finally:
         sys.path.pop(0)
     data_root = make_data_root(work / "data")  # MINH HỌA, không phải FF++
@@ -444,13 +445,19 @@ def check_e2e(work: Path, ref: str, rep: Report) -> dict:
     _run_tree(ref_tree, work / "ref", data_root, "e2e")
     _run_tree(ref_tree, work / "ref2", data_root, "e2e")
     _run_tree(REPO, work / "new", data_root, "e2e")
+    _run_tree(REPO, work / "new2", data_root, "e2e")  # code mới chạy lại: phải tất định như code cũ
     res = {}
     for k in ("filt", "filt_mask_stress", "filt_bal_strong"):
-        a, a2, b = (torch.load(work / w / f"{k}.pt", weights_only=False) for w in ("ref", "ref2", "new"))
+        a, a2, b, b2 = (torch.load(work / w / f"{k}.pt", weights_only=False) for w in ("ref", "ref2", "new", "new2"))
         num = [c for c in a["log"].columns if a["log"][c].dtype.kind in "fi"]
+        # Cột rời rạc (AUC/ACC/... trên 48 frame val: 1 cặp đảo thứ tự = 1/320 AUC) chỉ ghi INFO; cột liên tục
+        # (loss, BCE, lr, tỉ lệ ảnh, epoch/step) giữ PASS/FAIL.
+        disc = [c for c in num if c in _DISCRETE_LOG_COLS]
+        cont = [c for c in num if c not in _DISCRETE_LOG_COLS]
 
-        def logd(x, y):
-            return float(np.nanmax(np.abs(x["log"][num].to_numpy(float) - y["log"][num].to_numpy(float))))
+        def logd(x, y, cols=None):
+            cols = cont if cols is None else cols
+            return float(np.nanmax(np.abs(x["log"][cols].to_numpy(float) - y["log"][cols].to_numpy(float))))
 
         def scd(x, y):
             return max(_maxabs(x["sc"][ds], y["sc"][ds]) for ds in x["sc"])
@@ -458,20 +465,28 @@ def check_e2e(work: Path, ref: str, rep: Report) -> dict:
         def metd(x, y):
             return max(abs(x["met"][m] - y["met"].get(m, np.nan)) for m in x["met"])
 
+        def met_worst(x, y):
+            return max(x["met"], key=lambda m: abs(x["met"][m] - y["met"].get(m, np.nan)))
+
         if list(a["log"].columns) != list(b["log"].columns) or len(a["log"]) != len(b["log"]):
             rep.check(f"B {k}: cấu trúc train_log", float("inf"), 0.0, 0.0, "khác cột/số epoch")
             continue
-        rep.check(f"B {k}: train_log (số)", logd(a, b), logd(a, a2), 1e-3)
+        rep.check(f"B {k}: train_log (cột liên tục)", logd(a, b), logd(a, a2), 1e-3, ", ".join(cont))
         rep.check(f"B {k}: best.pt (tương đối)", _rel(a["ck"], b["ck"]), _rel(a["ck"], a2["ck"]), 1e-3)
         rep.check(f"B {k}: logit eval", scd(a, b), scd(a, a2), 1e-2)
-        # Metric là hàm rời rạc của logit: val/test tổng hợp chỉ có n_real x n_fake cặp, một cặp đảo thứ tự (do logit
-        # lệch ở mức làm tròn, đã kiểm ở dòng "logit eval") đổi AUC đúng 1/(n_real n_fake). Chỉ ghi, không PASS/FAIL.
-        n_real, n_fake = N_TID["val"] * N_FRAMES, N_TID["val"] * len(METHODS) * N_FRAMES
-        q = 1.0 / (n_real * n_fake)
-        dm = metd(a, b)
-        rep.info(f"B {k}: metric result.json", dm, metd(a, a2),
-                 f"= {dm / q:.2f} cặp (real, fake) đảo thứ tự (1 cặp = AUC {q:.6f})")
-        res[k] = {"bitwise_log": a["log"].equals(b["log"]), "noise_bitwise_log": a["log"].equals(a2["log"])}
+        # Tất định: code cũ chạy lại trùng từng bit trên model tí hon -> code mới chạy lại cũng phải trùng.
+        rerun = max(logd(b, b2, num), _rel(b["ck"], b2["ck"]), scd(b, b2))
+        rep.check(f"B {k}: code mới chạy lại trùng nhau", rerun, max(logd(a, a2, num), _rel(a["ck"], a2["ck"]),
+                                                                    scd(a, a2)), 1e-6, "tất định như code cũ")
+        # Metric là hàm rời rạc của logit (val/test tổng hợp: 8 real x 40 fake frame -> 1 cặp = 1/320 AUC frame;
+        # 2 x 10 video -> 1 cặp = 0.05 AUC video): logit lệch ở mức làm tròn có thể đảo một cặp. Chỉ ghi, không FAIL.
+        if disc:
+            rep.info(f"B {k}: train_log (val metric rời rạc)", logd(a, b, disc), logd(a, a2, disc),
+                     max(disc, key=lambda c: float(np.nanmax(np.abs(a["log"][c].to_numpy(float)
+                                                                    - b["log"][c].to_numpy(float))))))
+        rep.info(f"B {k}: metric result.json", metd(a, b), metd(a, a2), f"lệch nhất: {met_worst(a, b)}")
+        res[k] = {"bitwise_log": a["log"].equals(b["log"]), "noise_bitwise_log": a["log"].equals(a2["log"]),
+                  "new_rerun_bitwise_log": b["log"].equals(b2["log"])}
 
     _run_tree(REPO, work / "nan", data_root, "nan")
     nan = json.loads((work / "nan" / "nan.json").read_text(encoding="utf-8"))

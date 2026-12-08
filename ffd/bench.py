@@ -22,11 +22,10 @@ from .config import TrainConfig
 from .heads.binary import _ORIG_BINARY_LOSS
 from .io_utils import write_json_atomic
 from .model import Detector
-from .train import _autocast, build_param_groups, compile_trunk, enable_cuda_fast_paths
+from .train import _autocast, build_param_groups, compile_trunk
 
 
 def _make_model(cfg: TrainConfig, device, compiled: bool):
-    enable_cuda_fast_paths(device)
     torch.manual_seed(cfg.seed)
     model = Detector(cfg).to(device)
     if torch.device(device).type == "cuda":

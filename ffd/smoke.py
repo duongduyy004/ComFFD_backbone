@@ -23,7 +23,7 @@ from .guards import allow_read
 from .heads.binary import _ORIG_BINARY_LOSS
 from .io_utils import write_json_atomic
 from .model import Detector
-from .train import enable_cuda_fast_paths, epoch_batches, loader_kwargs
+from .train import epoch_batches, loader_kwargs
 
 N_SAMPLES = 16
 
@@ -54,7 +54,6 @@ def smoke(cfg: TrainConfig, steps: int) -> Path:
     dump_samples(cfg.data_root, "rep", out / "samples")
 
     device = torch.device("cuda")
-    enable_cuda_fast_paths(device)
     torch.manual_seed(cfg.seed)
     model = Detector(cfg).to(device)
     cast_frozen_bf16(model)
