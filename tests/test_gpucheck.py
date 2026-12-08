@@ -51,3 +51,13 @@ def test_run_tree_passes_absolute_paths(monkeypatch, tmp_path):
     assert tree == tmp_path / "rel" / "tree" and Path(seen["cwd"]) == out
     # pipe của runner phải UTF-8 (Windows, Python 3.14: cp1252 -> UnicodeEncodeError khi in tiếng Việt)
     assert seen["env"]["PYTHONIOENCODING"] == "utf-8" and seen["env"]["PYTHONUTF8"] == "1"
+
+
+def test_info_rows_never_fail():
+    """Dòng INFO (metric rời rạc của phần B) chỉ ghi số, không làm gpucheck FAIL."""
+    r = G.Report()
+    r.check("x", 0.0, 0.0, 1e-6)
+    r.info("B metric", 0.003125, 0.0, "1 cặp đảo")
+    assert not r.failed and "INFO" in r.table() and r.rows[-1]["pass"] is None
+    r.check("y", 1.0, 0.0, 1e-6)
+    assert r.failed

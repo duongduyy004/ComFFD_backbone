@@ -485,8 +485,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
                 loss = loss + mask_loss(pred["mask_logit"], batch["mask"].to(device, non_blocking=True), mw, cfg.lambda_seg)
             check_now = (not is_cuda) or bi == 0 or (bi + 1) % SYNC_EVERY == 0 or bi == n_batches - 1
             if check_now and not torch.isfinite(loss):
+                # video của mọi batch từ lần kiểm trước (CUDA kiểm mỗi SYNC_EVERY bước nên batch gây NaN có thể nằm
+                # trước batch hiện tại; CPU kiểm mọi bước nên cửa sổ = batch hiện tại như cũ)
+                win = [i for b in batches[last_check_bi + 1:bi + 1] for i in b]
                 err = {"epoch": epoch, "step": step + 1, "loss": float(loss.detach()),
-                       "video_ids": sorted(set(vids[batches[bi]].tolist()))}
+                       "video_ids": sorted(set(vids[win].tolist()))}
                 write_json_atomic(err, d / "error.json")
                 pb.close()
                 raise FloatingPointError(f"Loss không hữu hạn ở epoch {epoch} step {step + 1}; "

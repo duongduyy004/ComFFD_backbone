@@ -126,10 +126,15 @@ class Report:
     def skip(self, name: str, why: str):
         self.rows.append({"check": name, "diff": None, "noise": None, "tol": None, "pass": None, "note": why})
 
+    def info(self, name: str, diff: float, noise: float, note: str = ""):
+        """Chỉ ghi số liệu, không PASS/FAIL (không tính vào `failed`)."""
+        self.rows.append({"check": name, "diff": diff, "noise": noise, "tol": None, "pass": None, "info": True,
+                          "note": note})
+
     def table(self) -> str:
         out = [f"{'check':<52} {'kết quả':<7} {'diff':>10} {'noise':>10} {'tol':>10}  ghi chú"]
         for r in self.rows:
-            v = "SKIP" if r["pass"] is None else ("PASS" if r["pass"] else "FAIL")
+            v = ("INFO" if r.get("info") else "SKIP") if r["pass"] is None else ("PASS" if r["pass"] else "FAIL")
             f = lambda x: "" if x is None else f"{x:10.3g}"  # noqa: E731
             out.append(f"{r['check']:<52} {v:<7} {f(r['diff'])} {f(r['noise'])} {f(r['tol'])}  {r['note']}")
         return "\n".join(out)
@@ -431,7 +436,7 @@ def check_e2e(work: Path, ref: str, rep: Report) -> dict:
         shutil.rmtree(work)
     sys.path.insert(0, str(REPO / "tests"))
     try:
-        from synth_ffpp import make_data_root
+        from synth_ffpp import METHODS, N_FRAMES, N_TID, make_data_root
     finally:
         sys.path.pop(0)
     data_root = make_data_root(work / "data")  # MINH HỌA, không phải FF++
@@ -459,15 +464,24 @@ def check_e2e(work: Path, ref: str, rep: Report) -> dict:
         rep.check(f"B {k}: train_log (số)", logd(a, b), logd(a, a2), 1e-3)
         rep.check(f"B {k}: best.pt (tương đối)", _rel(a["ck"], b["ck"]), _rel(a["ck"], a2["ck"]), 1e-3)
         rep.check(f"B {k}: logit eval", scd(a, b), scd(a, a2), 1e-2)
-        rep.check(f"B {k}: metric result.json", metd(a, b), metd(a, a2), 1e-3)
+        # Metric là hàm rời rạc của logit: val/test tổng hợp chỉ có n_real x n_fake cặp, một cặp đảo thứ tự (do logit
+        # lệch ở mức làm tròn, đã kiểm ở dòng "logit eval") đổi AUC đúng 1/(n_real n_fake). Chỉ ghi, không PASS/FAIL.
+        n_real, n_fake = N_TID["val"] * N_FRAMES, N_TID["val"] * len(METHODS) * N_FRAMES
+        q = 1.0 / (n_real * n_fake)
+        dm = metd(a, b)
+        rep.info(f"B {k}: metric result.json", dm, metd(a, a2),
+                 f"= {dm / q:.2f} cặp (real, fake) đảo thứ tự (1 cặp = AUC {q:.6f})")
         res[k] = {"bitwise_log": a["log"].equals(b["log"]), "noise_bitwise_log": a["log"].equals(a2["log"])}
 
     _run_tree(REPO, work / "nan", data_root, "nan")
     nan = json.loads((work / "nan" / "nan.json").read_text(encoding="utf-8"))
     ok = nan["raised"] is not None and nan["error_json"] is not None and not nan["last_pt"] and not nan["best_pt"]
+    n_vid = len((nan["error_json"] or {}).get("video_ids", []))
+    if ok and nan["n_calls"] > 3:  # phát hiện trễ (CUDA): error.json phải gồm video của cả cửa sổ, kể cả batch gây NaN
+        ok = n_vid > 4  # batch 4 ảnh có tối đa 4 video; cửa sổ nhiều batch phải nhiều hơn
     rep.check("B NaN ở bước không kiểm -> dừng, không lưu ckpt", 0.0 if ok else 1.0, 0.0, 0.0,
               f"raised={nan['raised'] is not None}, error.json step={(nan['error_json'] or {}).get('step')}, "
-              f"last.pt={nan['last_pt']}")
+              f"last.pt={nan['last_pt']}, số video trong error.json={n_vid}")
     res["nan"] = nan
     return res
 
