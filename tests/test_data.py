@@ -56,33 +56,42 @@ def test_data_hashes(data_root, tmp_path):
     assert data_hashes(root)["manifest_sha256"]["celebdf"] is None
 
 
+def _want_rep_paths(data_root):
+    """Rep phải giữ theo quy tắc lọc, tính độc lập với augfilter: r >= 0.75 và mask_frac_final >= median rep.
+    synth_ffpp: 4 tid train x 4 frame, r = R_CYCLE[f], mask = 0.02 (f + 1) -> median 0.05 -> giữ f = 2, 3 (8 ảnh)."""
+    a = aug_frames(data_root)
+    return list(a.path[(a.r >= 0.75) & (a.mask_frac_final >= a.mask_frac_final.median())])
+
+
 def test_trainlist_sizes(data_root):
-    raw = TrainList(data_root, "raw", 0, 0.5, 95)
-    aug = TrainList(data_root, "raw_rep", 0, 0.5, 95)
-    # rep cộng thêm vào raw, không thay ảnh raw nào
-    assert set(raw.items.source) == {"raw"} and len(aug.items) == len(raw.items) + len(aug_frames(data_root))
-    assert list(aug.items.path[:len(raw.items)]) == list(raw.items.path)
-    assert set(aug.items.source) == {"raw", "rep"} and (aug.items[aug.items.source == "rep"].label == 1).all()
-    x = raw[0]
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
+    raw = frames(data_root, "ffpp", "train")
+    # rep (đã lọc) cộng thêm sau raw, không thay ảnh raw nào
+    assert list(ds.items.path[:len(raw)]) == list(raw.path) and (ds.items.source[:len(raw)] == "raw").all()
+    rep = ds.items[ds.items.source == "rep"]
+    assert list(rep.path) == _want_rep_paths(data_root) and len(rep) == 8 and len(ds) == len(raw) + 8 == 104
+    assert set(ds.items.source) == {"raw", "rep"} and (rep.label == 1).all()
+    x = ds[0]
     assert x["image"].shape == (3, 224, 224) and x["source"] == "raw" and isinstance(x["jpeg"], bool)
 
 
 def test_trainlist_deterministic_per_epoch(data_root):
-    a = TrainList(data_root, "raw", 0, 0.5, 95)
-    b = TrainList(data_root, "raw", 0, 0.5, 95)
+    a = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
+    b = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
     a.set_epoch(2)
     b.set_epoch(2)
-    assert (a[3]["image"] == b[3]["image"]).all() and a[3]["jpeg"] == b[3]["jpeg"]
+    for i in (3, len(a) - 1):  # một ảnh raw, một ảnh rep
+        assert (a[i]["image"] == b[i]["image"]).all() and a[i]["jpeg"] == b[i]["jpeg"]
 
 
 def test_trainlist_rejects_non_train_aug(data_root, tmp_path):
     root = _copy(data_root, tmp_path / "r")
     p = root / "ffpp" / "manifest_aug.parquet"
     m = pd.read_parquet(p)
-    m.loc[0, "tid"] = "004"  # tid của val
+    m.loc[0, "tid"] = "004"  # tid của val; dòng 0 (r = 0.5) vốn bị lọc bỏ: guard phải chạy trước bước lọc
     m.to_parquet(p, index=False)
     with pytest.raises(LeakageError):
-        TrainList(root, "raw_rep", 0, 0.5, 95)
+        TrainList(root, "raw_rep_filt", 0, 0.5, 95)
 
 
 def test_synth_matches_v2_contract(data_root):
@@ -146,14 +155,14 @@ def test_guard_train_allows_aug_not_test():
             allow_read("train", w)
 
 
-# ---- 2 arm ----
+# ---- arm raw_rep_filt (arm duy nhất từ 09/12/2026) ----
 def test_arm_items_and_stats(data_root):
-    raw = TrainList(data_root, "raw", 0, 0.5, 95)
-    assert list(raw.items.columns) == ["path", "label", "source", "video_id"] and raw.aug_stats == {}
-    aug = TrainList(data_root, "raw_rep", 0, 0.5, 95)
-    assert aug.aug_stats == {"n_rep": int((aug.items.source == "rep").sum())} and aug.aug_stats["n_rep"] > 0
-    for t in (raw, aug):
-        assert set(t[0]) == set(t[len(t) - 1]) == {"image", "label", "source", "jpeg", "target", "weight"}
+    t = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
+    assert list(t.items.columns) == ["path", "label", "source", "video_id"]
+    # 16 rep trong manifest_aug (seam cũ bị bỏ), median mask 0.05, giữ 8 (xem _want_rep_paths)
+    assert t.aug_stats == {"n_rep": 8, "tau_m": pytest.approx(0.05), "n_rep_before": 16, "n_rep_kept": 8}
+    assert t.aug_stats["n_rep"] == int((t.items.source == "rep").sum())
+    assert set(t[0]) == set(t[len(t) - 1]) == {"image", "label", "source", "jpeg", "target", "weight"}
 
 
 def test_legacy_seam_rows_never_used(data_root, tmp_path):
@@ -185,8 +194,8 @@ def test_aug_frames_rejects_bad_rows(data_root, tmp_path):
 
 
 def test_trainlist_rejects_old_arms(data_root):
-    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc"):
-        with pytest.raises(ValueError):
+    for old in ("raw_aug", "raw_aug_filt", "raw_aug_filt_loc", "raw", "raw_rep"):  # raw, raw_rep gỡ 09/12/2026
+        with pytest.raises(ValueError, match="raw_rep_filt"):
             TrainList(data_root, old, 0, 0.5, 95)
 
 
@@ -208,7 +217,9 @@ def test_filter_aug_rule():
     kept, st = filter_aug(aug)  # median mask = 0.3 -> giữ r >= 0.75 và mask >= 0.3: dòng 3 và 4
     assert st["tau_m"] == pytest.approx(0.3) and list(kept.mask_frac_final) == [0.3, 0.4]
     assert (st["n_rep_before"], st["n_rep_kept"]) == (5, 2) and FILTER_MIN_R == 0.75
-    assert arm_constants("raw_rep") == {} and arm_constants("raw_rep_filt")["filter_min_r"] == 0.75
+    assert arm_constants("raw_rep_filt") == {"filter_min_r": 0.75, "filter_mask": "median_rep"}
+    with pytest.raises(ValueError):
+        arm_constants("raw_rep")  # arm đã gỡ
     with pytest.raises(ValueError):
         filter_aug(aug.iloc[0:0])
     with pytest.raises(ValueError):
@@ -216,13 +227,13 @@ def test_filter_aug_rule():
 
 
 def test_trainlist_raw_rep_filt(data_root):
-    allow_read("train", "ffpp_train")
-    full = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    """Lọc chỉ bớt rep: raw giữ nguyên, n_rep_before = mọi rep của manifest_aug (so với dữ liệu, không qua arm khác)."""
     filt = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
-    n_raw = int((full.items.source == "raw").sum())
+    n_raw = len(frames(data_root, "ffpp", "train"))
     assert int((filt.items.source == "raw").sum()) == n_raw  # raw giữ nguyên
-    assert 0 < filt.aug_stats["n_rep"] < full.aug_stats["n_rep"] and set(filt.items.source) == {"raw", "rep"}
-    assert filt.aug_stats["n_rep_before"] == full.aug_stats["n_rep"]
+    n_all = len(aug_frames(data_root))
+    assert 0 < filt.aug_stats["n_rep"] < n_all and set(filt.items.source) == {"raw", "rep"}
+    assert filt.aug_stats["n_rep_before"] == n_all
 
 
 # ---- Arm 1: StrongAug, nhãn mềm rep (06/12/2026) ----
@@ -245,7 +256,8 @@ def test_strong_aug_deterministic_and_shape():
 
 def test_strong_aug_off_keeps_old_images_bitexact(data_root):
     """strong_aug=False (mặc định): ảnh y như trước thay đổi (to_size, JPEG p_jpeg, lật) với đúng chuỗi rng cũ."""
-    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
+    assert ds.items.source[len(ds) - 1] == "rep"
     for i in (0, 5, 40, len(ds) - 1):
         rng = np.random.default_rng(io_utils.item_seed("0", "0", str(i)))
         img = to_size(io_utils.read_image(ds._paths[i]))
@@ -258,14 +270,14 @@ def test_strong_aug_off_keeps_old_images_bitexact(data_root):
 
 
 def test_strong_aug_skips_legacy_jpeg_and_changes_images(data_root):
-    a = TrainList(data_root, "raw", 0, 1.0, 95)
-    b = TrainList(data_root, "raw", 0, 1.0, 95, strong_aug=True)
+    a = TrainList(data_root, "raw_rep_filt", 0, 1.0, 95)
+    b = TrainList(data_root, "raw_rep_filt", 0, 1.0, 95, strong_aug=True)
     assert a[0]["jpeg"] is True and b[0]["jpeg"] is False  # p_jpeg cũ bỏ qua khi StrongAug đã gồm JPEG
     assert any(not torch.equal(a[i]["image"], b[i]["image"]) for i in range(8))
 
 
 def test_trainlist_targets(data_root):
-    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95, rep_label=0.9)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95, rep_label=0.9)
     it = ds.items
     for i in (int(it.index[it.source == "rep"][0]), int(it.index[(it.source == "raw") & (it.label == 1)][0]),
               int(it.index[it.label == 0][0])):
@@ -308,10 +320,7 @@ def test_blend_manifest_missing_raises_clear_error(data_root):
         aug_frames(data_root, BLEND)
 
 
-def test_blend_manifest_needs_filtered_arm_and_aug_arm(blend_root):
-    for arm in ("raw", "raw_rep"):
-        with pytest.raises(ValueError, match="raw_rep_filt"):
-            TrainList(blend_root, arm, 0, 0.5, 95, aug_manifest=BLEND)
+def test_aug_frames_rejects_unknown_manifest(blend_root):
     with pytest.raises(ValueError):
         aug_frames(blend_root, "manifest_x")
 
@@ -335,7 +344,7 @@ def _bright_side(img):
 
 
 def test_dataset_mask_flip_consistent(data_root):
-    ds = TrainList(data_root, "raw_rep", 0, 0.0, 95, with_mask=True)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.0, 95, with_mask=True)
     rep = [int(i) for i in ds.items.index[ds.items.source == "rep"]]
     sides = set()
     for e in range(1, 7):
@@ -351,7 +360,7 @@ def test_dataset_mask_flip_consistent(data_root):
 
 
 def test_dataset_mask_weights(data_root):
-    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95, with_mask=True)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95, with_mask=True)
     it = ds.items
     real = ds[int(it.index[it.label == 0][0])]
     fake = ds[int(it.index[(it.source == "raw") & (it.label == 1)][0])]
@@ -359,7 +368,7 @@ def test_dataset_mask_weights(data_root):
     assert real["mask_w"] == 1.0 and real["mask"].abs().sum() == 0
     assert fake["mask_w"] == 0.0 and fake["mask"].abs().sum() == 0  # FF++ fake không có mask: không tính loss mask
     assert rep["mask_w"] == 1.0 and rep["mask"].sum() > 0 and 0 <= float(rep["mask"].min()) <= float(rep["mask"].max()) <= 1
-    assert "mask" not in TrainList(data_root, "raw_rep", 0, 0.5, 95)[0]  # mặc định không đọc mask
+    assert "mask" not in TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)[0]  # mặc định không đọc mask
 
 
 # ---- sau review cuối: ràng buộc manifest blend với nguồn ----

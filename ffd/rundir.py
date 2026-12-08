@@ -1,4 +1,4 @@
-"""Thư mục run `<ckpt_root>/<run_name>` (mặc định checkpoints/clip/raw, checkpoints/clip/raw_rep): chống ghi đè
+"""Thư mục run `<ckpt_root>/<run_name>` (run_name mặc định = arm): chống ghi đè
 run đã xong, dọn kết quả cũ khi --force, run_info.json.
 
 Quy tắc:

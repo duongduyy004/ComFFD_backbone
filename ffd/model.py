@@ -1,12 +1,11 @@
-"""Detector = LoraTrunk (backbone theo config) + head. Tham số huấn luyện: LoRA (peft "lora") hoặc LayerNorm
-(peft "ln"), cộng head. `feat_norm`: chuẩn hóa L2 CLS trước head (Yermakov và cs., arXiv 2503.19683, mục 3.5).
+"""Detector = LoraTrunk (backbone theo config) + head (+ đầu mask phụ ở Arm 3). Tham số huấn luyện: LoRA
+(peft "lora"), thêm LayerNorm (peft "lora+ln", Arm 4), cộng head.
 
 Trạng thái: chưa chạy thử.
 """
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from .backbone import LoraTrunk
@@ -24,7 +23,6 @@ class Detector(nn.Module):
                                model_class=cfg.model_class, image_mean=cfg.image_mean, image_std=cfg.image_std,
                                peft=cfg.peft)
         self.head = build_head(cfg.head, self.trunk.dim)  # dim lấy từ hidden_size, không hardcode
-        self.feat_norm = bool(cfg.feat_norm)
         self._stress_gens: dict = {}
         self._stress_seed = None
         if cfg.mask_loss:  # Arm 3: đầu mask phụ, chỉ chạy lúc train
@@ -34,13 +32,11 @@ class Detector(nn.Module):
         other = sorted(n for n in names if not ("lora_" in n or n in ln or n.startswith(("head.", "mask_head."))))
         if other:  # chỉ LoRA / LayerNorm (tùy peft) và head được train
             raise AssertionError(f"tham số train ngoài dự kiến: {other[:5]}")
-        if cfg.peft == "ln" and any("lora_" in n for n in names):
-            raise AssertionError("peft='ln' nhưng còn tham số LoRA")
         if cfg.peft == "lora+ln" and not (any("lora_" in n for n in names) and ln <= names and ln):
             raise AssertionError("peft='lora+ln' phải train cả LoRA lẫn LayerNorm")
 
     def no_decay_names(self) -> set:
-        """Tham số không weight decay: LayerNorm khi LN-tuning (decay kéo gain về 0). LoRA và head giữ như cũ."""
+        """Tham số không weight decay: LayerNorm khi peft "lora+ln" (decay kéo gain về 0). LoRA và head giữ weight decay."""
         return {f"trunk.{n}" for n in self.trunk.ln_param_names()}
 
     def _stress_generator(self, device):
@@ -70,8 +66,6 @@ class Detector(nn.Module):
         else:
             out = self.trunk(x)
         patch_last = out["patch_last"]
-        if self.feat_norm:
-            out = {**out, "cls": F.normalize(out["cls"].float(), dim=-1)}
         pred = self.head(out)
         if self.cfg.mask_loss and self.training:
             pred["mask_logit"] = self.mask_head(patch_last)

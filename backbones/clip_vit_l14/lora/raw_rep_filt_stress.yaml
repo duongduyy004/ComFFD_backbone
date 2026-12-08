@@ -18,7 +18,6 @@ peft: lora+ln # LoRA + mọi nn.LayerNorm (thư mục lora chỉ quyết định
 lora_r: 16
 lora_alpha: 16
 lora_dropout: 0.0
-feat_norm: false
 tap_layers: []
 head: binary
 batch_size: 32
@@ -27,7 +26,6 @@ weight_decay: 0.01
 warmup_frac: 0.05
 max_epochs: 15
 patience: 3
-select_metric: auc
 p_jpeg: 0.5 # bị bỏ qua khi strong_aug: true (StrongAug đã có JPEG)
 jpeg_q: 95
 

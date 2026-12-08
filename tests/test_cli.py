@@ -13,7 +13,7 @@ def run_cli(args):
 
 def test_cli_parses_commands():
     p = build_parser()
-    for argv in (["main", "--config", "c.yaml", "--set", "lr=1e-4"],
+    for argv in (["train", "--config", "c.yaml", "--set", "lr=1e-4"],
                  ["train", "--config", "c.yaml", "--resume"], ["train", "--config", "c.yaml", "--force"],
                  ["eval", "--run", "r"], ["eval", "--run", "r", "--data-root", "d"],
                  ["eval", "--run", "r", "--datasets", "val", "--force", "--no-progress"],
@@ -22,7 +22,9 @@ def test_cli_parses_commands():
         assert a.cmd == argv[0] and callable(a.fn)
     with pytest.raises(SystemExit):
         p.parse_args(["report", "--runs-root", "r"])  # lệnh cũ đã bỏ
-    for old in (["compare", "--ckpt-root", "ck"], ["main-v2", "--config", "c.yaml"]):
+    # main, diagnose, lora-scale gỡ 09/12/2026
+    for old in (["compare", "--ckpt-root", "ck"], ["main-v2", "--config", "c.yaml"], ["main", "--config", "c.yaml"],
+                ["diagnose", "--ckpt-root", "ck"], ["lora-scale", "select", "--run", "r"]):
         with pytest.raises(SystemExit):
             p.parse_args(old)
 
@@ -38,9 +40,9 @@ def test_no_pilot_command():
 
 
 def test_parse_set():
-    assert parse_sets(["lr=1e-4", "seed=2", "arm=raw_rep", "num_workers=0", "grad_checkpointing=false",
+    assert parse_sets(["lr=1e-4", "seed=2", "arm=raw_rep_filt", "num_workers=0", "grad_checkpointing=false",
                        "tap_layers=[8,16]"]) == \
-        {"lr": 1e-4, "seed": 2, "arm": "raw_rep", "num_workers": 0, "grad_checkpointing": False, "tap_layers": [8, 16]}
+        {"lr": 1e-4, "seed": 2, "arm": "raw_rep_filt", "num_workers": 0, "grad_checkpointing": False, "tap_layers": [8, 16]}
     with pytest.raises(ValueError):
         parse_sets(["noequals"])
 
@@ -58,19 +60,14 @@ def test_train_resume_and_force_rejected(tmp_path):
 
 
 def test_bad_config_key_clean_exit(tmp_path):
-    r = run_cli(["main", "--config", str(_cfg(tmp_path)), "--set", "lrr=1"])
+    r = run_cli(["train", "--config", str(_cfg(tmp_path)), "--set", "lrr=1"])
     assert r.returncode != 0 and "lrr" in r.stderr and "Traceback" not in r.stderr
+    assert not (tmp_path / "ck").exists()
 
 
 def test_malformed_set_clean_exit(tmp_path):
     r = run_cli(["train", "--config", str(_cfg(tmp_path)), "--set", "x=["])
     assert r.returncode != 0 and "Traceback" not in r.stderr
-
-
-def test_main_without_celebdf_clean_exit(tmp_path):
-    r = run_cli(["main", "--config", str(_cfg(tmp_path))])
-    assert r.returncode != 0 and "celebdf" in r.stderr and "Traceback" not in r.stderr
-    assert not (tmp_path / "ck").exists()
 
 
 def test_smoke_steps_lt_2():
@@ -91,7 +88,7 @@ def test_smoke_dump_samples(data_root, tmp_path):
 
 
 def test_eval_refuses_overwrite_without_force(tmp_path):
-    run = tmp_path / "raw"
+    run = tmp_path / "raw_rep_filt"
     run.mkdir()
     (run / "result.json").write_text("{}")
     r = run_cli(["eval", "--run", str(run)])
@@ -99,18 +96,11 @@ def test_eval_refuses_overwrite_without_force(tmp_path):
     assert (run / "result.json").read_text() == "{}"
 
 
-def test_eval_pilot_run_only_val(tmp_path):
-    """Run pilot cũ trên đĩa (run_name pilot/...) không được chấm ffpp_test/celebdf, kể cả với --force."""
-    import json
-
-    run = tmp_path / "pilot" / "lr1e-4_p0.5"
-    run.mkdir(parents=True)
-    (run / "run_info.json").write_text(json.dumps({"config": {"run_name": "pilot/lr1e-4_p0.5"}}))
-    for ds in (["--datasets", "val,ffpp_test"], [], ["--datasets", "celebdf", "--force"]):
-        r = run_cli(["eval", "--run", str(run), *ds])
-        assert r.returncode != 0 and "pilot" in r.stderr and "Traceback" not in r.stderr
+def test_eval_rejects_bad_datasets(tmp_path):
+    run = tmp_path / "raw_rep_filt"
+    run.mkdir()
     r = run_cli(["eval", "--run", str(run), "--datasets", "bogus"])
-    assert r.returncode != 0 and "bogus" in r.stderr
+    assert r.returncode != 0 and "bogus" in r.stderr and "Traceback" not in r.stderr
 
 
 # ---- Arm 1-5: YAML và lệnh chạy (06/12/2026) ----
@@ -145,36 +135,25 @@ def test_all_arm_yamls_load_and_chain():
         assert required <= diff <= allowed, (name, sorted(diff))
         assert cur.run_name == name and cur.arm == "raw_rep_filt"
     assert len({config_hash(c) for c in cfgs}) == len(cfgs)  # Arm 0-4 có hash khác nhau
+    # raw.yaml, raw_rep.yaml (baseline StrongAug arm raw/raw_rep) đã gỡ 09/12/2026: chỉ còn config.yaml + Arm 1-4
+    root = _arm_cfgs()[0]
+    assert {p.stem for p in root.glob("*.yaml")} == {"config", *ARM_YAMLS}
 
 
 def test_readme_lists_arm_commands():
+    import re
     from pathlib import Path
 
     text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    # README 09/12/2026: bảng arm ghi thư mục ở tiêu đề cột, mỗi dòng một `<arm>.yaml`; lệnh train trỏ tới Arm 1
+    assert "| YAML (`backbones/clip_vit_l14/lora/`) |" in text
     for n in ARM_YAMLS:
-        assert f"backbones/clip_vit_l14/lora/{n}.yaml" in text, n
-    for s in ("ffd.cli eval --run", "ffd.cli calib --run", "build_rep_blend.py", "--check", "--write"):
+        assert re.search(rf"^\| \d \| `{n}\.yaml` \|", text, re.M), n
+    assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml" in text
+    assert re.search(r"ffd\.cli eval +--run", text)
+    for s in ("ffd.cli calib --run", "build_rep_blend.py", "--check", "--write"):
         assert s in text, s
     assert text.index("--check") < text.index("--write")  # đúng thứ tự: kiểm, dry-run, rồi ghi
-
-
-def test_strong_aug_baseline_yamls_load():
-    from pathlib import Path
-
-    from ffd.config import config_hash, load_train_config
-
-    root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
-    want = {
-        "raw": ("raw", "balanced"),
-        "raw_rep": ("raw_rep", "balanced"),
-    }
-    cfgs = []
-    for name, (arm, sampler) in want.items():
-        c = load_train_config(root / f"{name}.yaml")
-        assert c.run_name == name and c.arm == arm and c.sampler == sampler and c.strong_aug is True
-        cfgs.append(c)
-    arm1 = load_train_config(root / "raw_rep_filt.yaml")
-    assert len({config_hash(c) for c in [*cfgs, arm1]}) == len(cfgs) + 1
 
 
 def test_cli_train_auto_runs_eval(tmp_path, monkeypatch):
@@ -199,18 +178,19 @@ def test_cli_train_auto_runs_eval(tmp_path, monkeypatch):
     assert C.main(["train", "--config", str(cfg_p)]) == 0
     assert calls == [
         ("train", None, False, False),
-        ("eval", tmp_path / "ck" / "raw", C.EVAL_DATASETS),
+        ("eval", tmp_path / "ck" / "raw_rep_filt", C.EVAL_DATASETS),
     ]
 
     calls.clear()
     assert C.main(["train", "--config", str(cfg_p), "--no-eval"]) == 0
     assert calls == [("train", None, False, False)]
 
+    # Không còn ngoại lệ run_name pilot/... (gỡ 09/12/2026): run nào cũng tự eval đủ EVAL_DATASETS
     calls.clear()
     assert C.main(["train", "--config", str(cfg_p), "--set", "run_name=pilot/x"]) == 0
     assert calls == [
         ("train", "pilot/x", False, False),
-        ("eval", tmp_path / "ck" / "pilot/x", ("val",)),
+        ("eval", tmp_path / "ck" / "pilot/x", C.EVAL_DATASETS),
     ]
 
 
@@ -219,7 +199,7 @@ def test_cli_train_auto_eval_error_clean_exit(tmp_path, monkeypatch):
     import ffd.evaluate as E
     import ffd.train as T
 
-    monkeypatch.setattr(T, "train", lambda cfg, *, resume=False, force=False: tmp_path / "ck" / "raw")
+    monkeypatch.setattr(T, "train", lambda cfg, *, resume=False, force=False: tmp_path / "ck" / "raw_rep_filt")
 
     def boom(run, *, datasets=None):
         raise ValueError("hash lệch")

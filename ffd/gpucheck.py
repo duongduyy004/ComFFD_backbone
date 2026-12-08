@@ -366,10 +366,11 @@ base = dict(data_root=pathlib.Path(data_root), ckpt_root=out / "ck", seed=0, bat
             num_workers=0, model_name="local-tiny", lora_r=4, lora_alpha=8, lora_dropout=0.0,
             lora_targets=("q_proj", "v_proj"), grad_checkpointing=False)
 if mode == "e2e":
-    cfgs = {"raw": dict(arm="raw"),
-            "rep_mask_stress": dict(arm="raw_rep", run_name="a4b", peft="lora+ln", mask_loss=True, p_stress=0.5,
+    cfgs = {"filt": dict(arm="raw_rep_filt"),
+            "filt_mask_stress": dict(arm="raw_rep_filt", run_name="a4b", peft="lora+ln", mask_loss=True, p_stress=0.5,
                                     stress_k=0.35, tap_layers=(6, 12)),
-            "rep_strong": dict(arm="raw_rep", run_name="sa", strong_aug=True)}
+            "filt_bal_strong": dict(arm="raw_rep_filt", run_name="a1", sampler="balanced", rep_label=0.9,
+                                    strong_aug=True)}
     for k, kw in cfgs.items():
         d = train(TrainConfig(**{**base, **kw}), vision_config=vc, allow_cpu=cpu)
         log = pd.read_csv(d / "train_log.csv").drop(columns=["seconds", "data_seconds", "val_seconds"])
@@ -388,7 +389,7 @@ elif mode == "nan":
         l = orig(self, pred, targets)
         return l * float("nan") if len(calls) == 3 else l   # bước bi=2: không phải bước kiểm trên CUDA
     BinaryHead.compute_loss = bad
-    cfg = TrainConfig(**{**base, "arm": "raw", "batch_size": 4, "max_epochs": 1, "run_name": "nan"})
+    cfg = TrainConfig(**{**base, "arm": "raw_rep_filt", "batch_size": 4, "max_epochs": 1, "run_name": "nan"})
     raised = None
     try:
         train(cfg, vision_config=vc, allow_cpu=cpu)
@@ -434,7 +435,7 @@ def check_e2e(work: Path, ref: str, rep: Report) -> dict:
     _run_tree(ref_tree, work / "ref2", data_root, "e2e")
     _run_tree(REPO, work / "new", data_root, "e2e")
     res = {}
-    for k in ("raw", "rep_mask_stress", "rep_strong"):
+    for k in ("filt", "filt_mask_stress", "filt_bal_strong"):
         a, a2, b = (torch.load(work / w / f"{k}.pt", weights_only=False) for w in ("ref", "ref2", "new"))
         num = [c for c in a["log"].columns if a["log"][c].dtype.kind in "fi"]
 

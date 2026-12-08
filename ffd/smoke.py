@@ -2,7 +2,7 @@
 
 Ghi `<ckpt_root>/smoke/smoke.json` (peak_vram_gb, sec_per_step, batch_size, steps, model_revision, model_commit) và
 `<ckpt_root>/smoke/samples/rep_XX.<đuôi gốc>` (16 ảnh, chép nguyên file, trải đều theo manifest_aug).
-Train trên TrainList arm raw_rep (chỉ đọc train/aug), không ghi vào run dir, không chạm val/test.
+Train trên TrainList theo arm của config (chỉ đọc train/aug), không ghi vào run dir, không chạm val/test.
 Trạng thái: chưa chạy thử trên GPU.
 """
 from __future__ import annotations
@@ -60,7 +60,7 @@ def smoke(cfg: TrainConfig, steps: int) -> Path:
     cast_frozen_bf16(model)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay, fused=True)
-    ds = TrainList(cfg.data_root, "raw_rep", cfg.seed, cfg.p_jpeg, cfg.jpeg_q)
+    ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q)
     use_fast_head_loss = type(model.head).loss is _ORIG_BINARY_LOSS
     model.train()
     torch.cuda.reset_peak_memory_stats()

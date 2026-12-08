@@ -9,22 +9,21 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ..config import ARMS, FILTER_ARMS
+from ..config import ARMS
 
 FILTER_MIN_R = 0.75
 
 
 def arm_constants(arm: str) -> dict:
-    """Hằng số gắn arm. Arm không lọc -> {}."""
+    """Hằng số gắn arm (mọi arm hiện tại đều lọc rep)."""
     if arm not in ARMS:
         raise ValueError(f"arm phải thuộc {ARMS}, nhận {arm!r}")
-    return {"filter_min_r": FILTER_MIN_R, "filter_mask": "median_rep"} if arm in FILTER_ARMS else {}
+    return {"filter_min_r": FILTER_MIN_R, "filter_mask": "median_rep"}
 
 
 def check_arm_constants(arm: str, info: dict, action: str) -> None:
-    """Arm lọc: run_info.json phải có `arm_constants` đúng bằng hằng số hiện tại, nếu không ValueError.
-    Dùng cho resume (train) và kiểm run cũ (experiment.check_run_data). Arm không lọc: không kiểm."""
-    if arm in FILTER_ARMS and info.get("arm_constants") != arm_constants(arm):
+    """run_info.json phải có `arm_constants` đúng bằng hằng số hiện tại, nếu không ValueError (dùng khi resume)."""
+    if info.get("arm_constants") != arm_constants(arm):
         raise ValueError(f"hằng số arm khác run cũ ({info.get('arm_constants')} != {arm_constants(arm)}); {action}")
 
 

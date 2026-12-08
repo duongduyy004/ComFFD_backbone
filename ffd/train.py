@@ -7,12 +7,12 @@ Quy ước:
   cho dataset, nên DataLoader train và val dựng MỘT lần, worker sống suốt run (persistent_workers) mà ảnh và thứ
   tự vẫn y như bản dựng lại loader mỗi epoch (seed ảnh = item_seed(seed, epoch, i), không đổi; 03/12/2026).
 - AdamW + warmup tuyến tính (`warmup_frac`) + cosine trên `max_epochs * ceil(N / batch_size)` bước; clip grad norm 1.0.
-  peft "ln": tham số LayerNorm không weight decay (nhóm thứ hai). peft "lora": một nhóm như cũ.
+  peft "lora": một nhóm; "lora+ln" (Arm 4): thêm nhóm LayerNorm (lr_ln, không weight decay).
 - Cuối mỗi epoch: val FF++ (frame, eval_transform) -> auc_frame, bce, acc, precision, recall, f1 (ngưỡng logit >= 0,
   `metrics.threshold_metrics`; chỉ để theo dõi, không dùng chọn best) -> cập nhật best -> một dòng train_log.csv
-  -> last.pt. `select_metric` "auc" (mặc định, như cũ): best theo (AUC frame, BCE): AUC hơn > 1e-4 thắng, hòa trong
-  1e-4 thì BCE thấp hơn; `bad_epochs` tăng khi AUC frame không vượt best cũ quá 1e-4 (hòa mà BCE tốt hơn vẫn cập
-  nhật best.pt nhưng vẫn tính là epoch xấu). "bce": đảo vai trò, BCE thấp hơn quá 1e-4 thắng, hòa thì AUC cao hơn; dừng khi `bad_epochs >= patience` hoặc hết `max_epochs`. `stopped_early` chỉ True khi
+  -> last.pt. Best theo (AUC frame, BCE): AUC hơn > 1e-4 thắng, hòa trong 1e-4 thì BCE thấp hơn; `bad_epochs` tăng
+  khi AUC frame không vượt best cũ quá 1e-4 (hòa mà BCE tốt hơn vẫn cập nhật best.pt nhưng vẫn tính là epoch xấu);
+  dừng khi `bad_epochs >= patience` hoặc hết `max_epochs`. `stopped_early` chỉ True khi
   dừng vì patience TRƯỚC max_epochs (đủ patience đúng ở epoch cuối -> False).
 - Resume chỉ ở biên epoch, từ last.pt; best.pt và train_log.csv được đưa về khớp last.pt (bỏ phần ghi sau nó).
   train_log.csv cũ (11 cột, trước 16/11) được ghi lại với header LOG_COLS mới, ô thiếu để trống.
@@ -25,7 +25,7 @@ Quy ước:
 - Tốc độ (08/12/2026, khóa ngoài config_hash, ghi vào run_info): `compile` -> `compile_trunk` (torch.compile tại chỗ,
   checkpoint không đổi); `eval_batch_size` -> batch khi chấm val mỗi epoch (None = batch_size). Biến môi trường
   `FFD_COMPILE_BACKEND` (mặc định inductor) chỉ để test CPU dùng aot_eager.
-- run_info của arm raw_rep có `aug_stats` (số rep dùng để train).
+- run_info có `aug_stats` (số rep dùng để train) và `arm_constants` (hằng số lọc rep).
 Trạng thái: chưa chạy thử trên GPU (chỉ test CPU với CLIP tí hon ngẫu nhiên).
 """
 from __future__ import annotations
@@ -47,7 +47,7 @@ import torch
 
 from . import metrics, progress
 from .backbone import cast_frozen_bf16
-from .config import AUG_ARMS, TrainConfig, run_name_of
+from .config import TrainConfig, run_name_of
 from .data.augfilter import arm_constants, check_arm_constants
 from .data.ffpp import frames
 from .data.trainset import TrainList
@@ -66,7 +66,6 @@ LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
 TOL = 1e-4
 SYNC_EVERY = 25    # trên CUDA chỉ đồng bộ kiểm NaN / cập nhật tqdm mỗi N bước thay vì chặn GPU mọi bước
 BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32 (Arm 1+)
-BALANCED_RAW_QUOTA = {"real": 0.5, "fake": 0.5}  # 16/16 ở batch 32 (arm="raw", sampler="balanced")
 
 
 def enable_cuda_fast_paths(device) -> None:
@@ -81,17 +80,10 @@ def effective_eval_bs(cfg: TrainConfig, device=None) -> int:
     return int(cfg.eval_batch_size) if cfg.eval_batch_size is not None else cfg.batch_size
 
 
-def is_better(new, best, tol: float = TOL, metric: str = "auc") -> bool:
-    """new/best = (AUC frame, BCE). metric "auc": AUC hơn > tol thắng; |ΔAUC| <= tol thì BCE thấp hơn thắng.
-    metric "bce": BCE thấp hơn > tol thắng; |ΔBCE| <= tol thì AUC cao hơn thắng."""
+def is_better(new, best, tol: float = TOL) -> bool:
+    """new/best = (AUC frame, BCE). AUC hơn > tol thắng; |ΔAUC| <= tol thì BCE thấp hơn thắng."""
     if best is None:
         return True
-    if metric == "bce":
-        if new[1] < best[1] - tol:
-            return True
-        if new[1] > best[1] + tol:
-            return False
-        return new[0] > best[0]
     if new[0] > best[0] + tol:
         return True
     if new[0] < best[0] - tol:
@@ -99,11 +91,11 @@ def is_better(new, best, tol: float = TOL, metric: str = "auc") -> bool:
     return new[1] < best[1]
 
 
-def improved(new, best, tol: float = TOL, metric: str = "auc") -> bool:
-    """Epoch có tiến bộ thật (reset patience): metric chính tốt hơn best cũ quá tol."""
+def improved(new, best, tol: float = TOL) -> bool:
+    """Epoch có tiến bộ thật (reset patience): AUC frame tốt hơn best cũ quá tol."""
     if best is None:
         return True
-    return new[1] < best[1] - tol if metric == "bce" else new[0] > best[0] + tol
+    return new[0] > best[0] + tol
 
 
 def epoch_batches(n: int, bs: int, seed: int, epoch: int) -> list[list[int]]:
@@ -353,8 +345,8 @@ def draw_stress_mask(labels: torch.Tensor, p: float, generator: torch.Generator 
 
 
 def build_param_groups(model, cfg: TrainConfig) -> list[dict]:
-    """Nhóm tham số cho AdamW. peft "lora": một nhóm như cũ; "ln": nhóm thứ hai LayerNorm không weight decay (như cũ,
-    state_dict optimizer của run cũ vẫn nạp được). "lora+ln" (Arm 4): [LoRA + head + mask_head, lr, wd] +
+    """Nhóm tham số cho AdamW. peft "lora": một nhóm (state_dict optimizer của run cũ vẫn nạp được).
+    "lora+ln" (Arm 4): [LoRA + head + mask_head, lr, wd] +
     [LayerNorm, lr_ln, wd 0]. Số tham số mọi nhóm phải bằng số tham số requires_grad
     (mask_head không được rơi khỏi optimizer)."""
     named = [(k, p) for k, p in model.named_parameters() if p.requires_grad]
@@ -363,9 +355,7 @@ def build_param_groups(model, cfg: TrainConfig) -> list[dict]:
         groups = [{"params": [p for k, p in named if k not in nd], "weight_decay": cfg.weight_decay, "lr": cfg.lr},
                   {"params": [p for k, p in named if k in nd], "weight_decay": 0.0, "lr": cfg.lr_ln}]
     else:
-        groups = [{"params": [p for k, p in named if k not in nd], "weight_decay": cfg.weight_decay}]
-        if nd:  # chỉ peft "ln": LoRA giữ đúng một nhóm như cũ
-            groups.append({"params": [p for k, p in named if k in nd], "weight_decay": 0.0})
+        groups = [{"params": [p for _, p in named], "weight_decay": cfg.weight_decay}]
     n_group, n_train = sum(p.numel() for g in groups for p in g["params"]), sum(p.numel() for _, p in named)
     if n_group != n_train:
         raise AssertionError(f"nhóm tham số có {n_group} phần tử, requires_grad có {n_train}")
@@ -410,10 +400,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
                  "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
                  "compile": cfg.compile, "eval_batch_size": val_bs}
-        if cfg.arm in AUG_ARMS:
-            extra["aug_stats"] = ds.aug_stats
-            if arm_constants(cfg.arm):
-                extra["arm_constants"] = arm_constants(cfg.arm)
+        extra["aug_stats"] = ds.aug_stats
+        extra["arm_constants"] = arm_constants(cfg.arm)
         write_run_info(d, cfg, extra)
     allow_read("train", "ffpp_val")
     val_df = frames(cfg.data_root, "ffpp", "val")
@@ -424,10 +412,9 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     if n == 0:
         raise ValueError("Tập train rỗng")
     if cfg.sampler == "balanced":
-        # Số batch/epoch = Arm 0 (raw + rep đã lọc; hoặc raw với arm="raw") để bước tối ưu, cosine, patience khớp
+        # Số batch/epoch = Arm 0 (raw + rep đã lọc) để bước tối ưu, cosine, patience khớp
         groups = np.where(labels == 0, "real", np.where(sources == "rep", "rep", "fake"))
-        quota = BALANCED_RAW_QUOTA if cfg.arm == "raw" else BALANCED_QUOTA
-        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, quota,
+        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, BALANCED_QUOTA,
                                             math.ceil(ds.n_arm0 / cfg.batch_size))
     else:
         sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)
@@ -457,7 +444,6 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     loader = torch.utils.data.DataLoader(ds, batch_sampler=sampler,
                                          **loader_kwargs(cfg.num_workers, device, cfg.seed, persistent=True))
     val_loader = eval_loader(val_df, val_bs, device, cfg.num_workers, persistent=True)
-    metric = cfg.select_metric
     use_fast_head_loss = type(model.head).loss is _ORIG_BINARY_LOSS
     is_cuda = device.type == "cuda"
     model.train()
@@ -531,11 +517,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         val_s = time.perf_counter() - t_val
         new = (m["auc_frame"], m["bce"])
         old = None if best is None else (best["auc_frame"], best["bce"])
-        if is_better(new, old, metric=metric):
+        if is_better(new, old):
             best = {"epoch": epoch, "step": step, "auc_frame": m["auc_frame"], "bce": m["bce"]}
             best_state = model.trainable_state_dict()
             _atomic_save({"trainable": best_state, **best}, d / "best.pt")
-        bad = 0 if improved(new, old, metric=metric) else bad + 1
+        bad = 0 if improved(new, old) else bad + 1
         _append_log(d / "train_log.csv", {
             "epoch": epoch, "step": step, "train_loss": loss_sum / n_seen, "lr": sched.get_last_lr()[0],
             "val_auc_frame": m["auc_frame"], "val_bce": m["bce"], "val_acc": m["acc"],

@@ -1,6 +1,6 @@
-"""CLI: python -m ffd.cli {main,train,eval,calib,smoke,bench,gpucheck,diagnose,lora-scale}.
+"""CLI: python -m ffd.cli {train,eval,calib,smoke,bench,gpucheck}.
 
-Thứ tự dùng: smoke -> main (2 arm raw, raw_rep; lr, p_jpeg lấy từ config).
+Thứ tự dùng: smoke -> gpucheck -> train (tự eval) -> calib, mỗi arm một config (CompFFD/ablation_arms_design.md).
 Import nặng (torch, model) để trễ trong từng lệnh, nên lỗi tham số thất bại nhanh.
 CLI không truyền allow_cpu (train thật cần CUDA). `--set k=v` đi qua load_train_config (khóa lạ bị từ chối).
 Trạng thái: chưa chạy thử trên GPU.
@@ -21,7 +21,7 @@ def _scalar(v: str, yaml):
 
 
 def parse_sets(items) -> dict:
-    """['lr=1e-4', 'arm=raw'] -> {'lr': 1e-4, 'arm': 'raw'}; giá trị parse bằng YAML (số, bool, chuỗi, list)."""
+    """['lr=1e-4', 'seed=1'] -> {'lr': 1e-4, 'seed': 1}; giá trị parse bằng YAML (số, bool, chuỗi, list)."""
     import yaml
 
     out = {}
@@ -44,20 +44,9 @@ def _load_cfg(config, sets):
         raise SystemExit(f"Lỗi config: {e}") from e
 
 
-def _cmd_main(a):
-    from . import experiment
-
-    cfg = _load_cfg(a.config, a.set)
-    try:
-        print(experiment.run_main(cfg, B=a.B))
-    except (FileNotFoundError, ValueError) as e:
-        raise SystemExit(f"Lỗi main: {e}") from e
-
-
 def _cmd_train(a):
     import gc
 
-    from .config import run_name_of
     from .train import train
 
     cfg = _load_cfg(a.config, a.set)
@@ -71,19 +60,16 @@ def _cmd_train(a):
         torch_mod.cuda.empty_cache()
     from .evaluate import evaluate_run
 
-    datasets = ("val",) if str(run_name_of(cfg)).startswith("pilot/") else EVAL_DATASETS
     try:
-        print(evaluate_run(run, datasets=datasets))
+        print(evaluate_run(run, datasets=EVAL_DATASETS))
     except ValueError as e:
         raise SystemExit(f"Lỗi eval: {e}") from e
 
 
 EVAL_DATASETS = ("val", "ffpp_test", "celebdf")
-_HELD_OUT = ("ffpp_test", "celebdf")
 
 
 def _cmd_eval(a):
-    import json
     from pathlib import Path
 
     run = Path(a.run)
@@ -93,14 +79,6 @@ def _cmd_eval(a):
         raise SystemExit(f"Lỗi eval: --datasets không hợp lệ {bad}; chỉ {list(EVAL_DATASETS)} (không rỗng)")
     if (run / "result.json").exists() and not a.force:
         raise SystemExit(f"Lỗi eval: {run / 'result.json'} đã có; dùng --force để chấm lại và ghi đè")
-    info_p = run / "run_info.json"
-    if info_p.exists():  # thiếu run_info -> evaluate_run báo lỗi
-        info = json.loads(info_p.read_text(encoding="utf-8"))
-        name = (info.get("config") or {}).get("run_name") or info.get("run_name") or ""
-        held = [x for x in datasets if x in _HELD_OUT]
-        if str(name).startswith("pilot/") and held:  # run pilot cũ (trước 16/11) trên đĩa: vẫn chỉ val
-            raise SystemExit(f"Lỗi eval: run pilot ({name}) chỉ được chấm val, không chấm {held} (chống leakage); "
-                             "dùng --datasets val")
     from .evaluate import evaluate_run
 
     try:
@@ -118,27 +96,6 @@ def _cmd_calib(a):
         print(calib.calibrate_run(Path(a.run)))
     except (ValueError, FileNotFoundError) as e:
         raise SystemExit(f"Lỗi calib: {e}") from e
-
-
-def _cmd_diagnose(a):
-    from .diagnose import diagnose
-
-    try:
-        print(diagnose(a.ckpt_root, data_root=a.data_root, n_per_kind=a.n, batch_size=a.batch_size,
-                       num_workers=a.num_workers))
-    except (ValueError, FileNotFoundError) as e:
-        raise SystemExit(f"Lỗi diagnose: {e}") from e
-
-
-def _cmd_lora_scale(a):
-    from pathlib import Path
-
-    from . import lora_scale
-
-    try:
-        getattr(lora_scale, a.stage)(Path(a.run), data_root=a.data_root, batch_size=a.batch_size)
-    except ValueError as e:
-        raise SystemExit(f"Lỗi lora-scale: {e}") from e
 
 
 def _cmd_smoke(a):
@@ -195,9 +152,6 @@ def build_parser() -> argparse.ArgumentParser:
         s.set_defaults(fn=fn)
         return s
 
-    m = with_config("main", _cmd_main, "train + eval raw, raw_rep (arm đã có result.json thì bỏ qua) "
-                    "-> videoboot, realfp, summary.{json,md} theo tiêu chí ghi trước")
-    m.add_argument("--B", type=int, default=4000, help="số vòng bootstrap")
     t = with_config("train", _cmd_train, "train và tự động eval best.pt của một run (<ckpt_root>/<run_name>)")
     t.add_argument("--resume", action="store_true", help="chạy tiếp từ last.pt")
     t.add_argument("--force", action="store_true", help="xóa kết quả cũ của run rồi chạy lại")
@@ -222,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--run", required=True)
     e.add_argument("--data-root", default=None, help="data_root trên máy eval (khác máy train); dữ liệu phải trùng hash")
     e.add_argument("--datasets", default=",".join(EVAL_DATASETS),
-                   help="danh sách cách nhau bởi dấu phẩy (val,ffpp_test,celebdf); run pilot cũ chỉ được val")
+                   help="danh sách cách nhau bởi dấu phẩy (val,ffpp_test,celebdf)")
     e.add_argument("--force", action="store_true", help="ghi đè result.json đã có")
     e.set_defaults(fn=_cmd_eval)
 
@@ -232,21 +186,6 @@ def build_parser() -> argparse.ArgumentParser:
     ca.add_argument("--run", required=True)
     ca.set_defaults(fn=_cmd_calib)
 
-    ls = sp.add_parser("lora-scale", parents=[common],
-                       help="thu nhỏ LoRA lúc inference: select (chỉ FF++ val, chọn alpha) rồi final (test + Celeb-DF)")
-    ls.add_argument("stage", choices=["select", "final"])
-    ls.add_argument("--run", required=True)
-    ls.add_argument("--data-root", default=None)
-    ls.add_argument("--batch-size", type=int, default=32)
-    ls.set_defaults(fn=_cmd_lora_scale)
-
-    g = sp.add_parser("diagnose", parents=[common], help="chẩn đoán raw_rep so với raw -> <ckpt_root>/diagnose/")
-    g.add_argument("--ckpt-root", required=True)
-    g.add_argument("--data-root", default=None, help="data_root trên máy này (mặc định: theo run_info)")
-    g.add_argument("--n", type=int, default=2000, help="số ảnh rep lấy mẫu")
-    g.add_argument("--batch-size", type=int, default=128)
-    g.add_argument("--num-workers", type=int, default=8)
-    g.set_defaults(fn=_cmd_diagnose)
     return p
 
 

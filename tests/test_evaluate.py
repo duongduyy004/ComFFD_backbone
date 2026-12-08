@@ -29,7 +29,7 @@ def tiny_mod():
 def trained(tiny_mod, data_root, tmp_path_factory):
     """Một run tí hon train trên CPU (2 epoch); trả (thư mục run, vision_config)."""
     kw = {k: v for k, v in tiny_mod.items() if k != "vision_config"}
-    cfg = TrainConfig(data_root=data_root, ckpt_root=tmp_path_factory.mktemp("ck"), arm="raw", seed=0,
+    cfg = TrainConfig(data_root=data_root, ckpt_root=tmp_path_factory.mktemp("ck"), arm="raw_rep_filt", seed=0,
                       batch_size=32, max_epochs=2, patience=5, num_workers=0, **kw)
     return train(cfg, vision_config=tiny_mod["vision_config"], allow_cpu=True), tiny_mod["vision_config"]
 
@@ -47,10 +47,14 @@ def test_result_json_schema(trained, data_root):
                       "val", "ffpp_test", "celebdf"}
     assert set(r["ffpp_test"]["auc_per_method"]) == {"DF", "F2F", "FS", "NT", "FSh"}
     assert r["ffpp_test"]["n_videos_dropped"] == 1
-    assert r["arm"] == "raw" and r["epochs_run"] == 2 and r["config"]["lora"]["r"] == 4
+    assert r["arm"] == "raw_rep_filt" and r["epochs_run"] == 2 and r["config"]["lora"]["r"] == 4
     assert r["config"]["manifest_sha256"]["raw"] and r["config"]["params_json_sha256"]
     from ffd.data.ffpp import data_hashes
-    assert r["config"]["manifest_sha256"]["celebdf"] == data_hashes(data_root)["manifest_sha256"]["celebdf"]
+    h = data_hashes(data_root)["manifest_sha256"]
+    assert r["config"]["manifest_sha256"]["celebdf"] == h["celebdf"]
+    assert r["config"]["manifest_sha256"]["aug"] == h["aug"]  # arm đọc manifest_aug -> hash được ghi
+    assert r["aug_stats"]["n_rep"] == 8  # 16 rep tổng hợp, giữ 8 sau lọc (xem test_data._want_rep_paths)
+    assert "feat_norm" not in r["config"] and "select_metric" not in r["config"]  # khóa đã gỡ 09/12/2026
     md = (trained[0] / "result.md").read_text(encoding="utf-8")
     assert "| dataset | n_frames | ACC | AUC | PREC | RECALL | F1 | AUC_video |" in md
     assert "best_epoch" in md and "AUC theo method" in md
@@ -174,6 +178,29 @@ def test_eval_rejects_changed_celebdf_manifest(trained, data_root, tmp_path):
     assert _ev(trained, data_root=root, datasets=("val",)).exists()
 
 
+def _set_cfg(run, **kw):
+    p = run / "run_info.json"
+    info = json.loads(p.read_text(encoding="utf-8"))
+    info["config"].update(kw)
+    p.write_text(json.dumps(info), encoding="utf-8")
+
+
+def test_eval_old_run_info_with_removed_keys(trained, data_root, tmp_path):
+    """run_info cũ còn feat_norm/select_metric ở giá trị mặc định: bỏ khóa, chấm bình thường (config_hash không đổi);
+    giá trị khác mặc định (không còn hỗ trợ) -> ValueError trước khi chấm."""
+    run, vc = _copy_run(trained, tmp_path)
+    _set_cfg(run, feat_norm=False, select_metric="auc")
+    r = json.loads(evaluate_run(run, data_root=data_root, vision_config=vc, device="cpu",
+                                datasets=("val",)).read_text(encoding="utf-8"))
+    assert r["arm"] == "raw_rep_filt" and "auc" in r["val"]
+    for k, v in (("feat_norm", True), ("select_metric", "bce")):
+        bad, _ = _copy_run(trained, tmp_path / k)
+        _set_cfg(bad, **{"feat_norm": False, "select_metric": "auc", k: v})
+        for f in [*bad.glob("scores_*.parquet"), bad / "result.json"]:
+            f.unlink(missing_ok=True)
+        with pytest.raises(ValueError, match=k):
+            evaluate_run(bad, data_root=data_root, vision_config=vc, device="cpu", datasets=("val",))
+        assert not list(bad.glob("scores_*.parquet")) and not (bad / "result.json").exists()
 
 
 def test_result_config_has_arm_keys(trained):

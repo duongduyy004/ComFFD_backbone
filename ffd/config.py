@@ -13,13 +13,11 @@ from typing import Literal
 
 import yaml
 
-# R0 raw (đối chứng), R1 raw_rep (raw + mọi rep, không lọc), R2 raw_rep_filt (như raw_rep nhưng lọc rep yếu theo
-# `data/augfilter.py`: r >= 0.75 và mask_frac_final >= median rep; thêm lại 06/12/2026 theo yêu cầu, tiêu chí lấy từ v1).
-# Seam (real ghép vùng từ frame lân cận, nhãn REAL) và arm raw_aug (raw + rep + seam) đã bỏ ngày 02/12/2026
-# (CompFFD/de_xuat_da_dang_fake_2026-12-02.md): ghép ảnh là chỉnh sửa nên không được mang nhãn REAL.
-ARMS = ("raw", "raw_rep", "raw_rep_filt")
-AUG_ARMS = ("raw_rep", "raw_rep_filt")  # đọc manifest_aug
-FILTER_ARMS = ("raw_rep_filt",)  # lọc rep trước khi train
+# Arm 0-5 (CompFFD/ablation_arms_design.md) đều trên tập raw_rep_filt: raw train + rep đã lọc theo `data/augfilter.py`
+# (r >= 0.75, mask_frac_final >= median rep); Arm 1-4 khác nhau ở các khóa sampler/rep_label/strong_aug/aug_manifest/
+# mask_loss/peft/p_stress, Arm 5 là hậu xử lý (`ffd.calib`). Arm raw, raw_rep (R0/R1 cũ), peft "ln" thuần, feat_norm,
+# select_metric "bce" đã gỡ ngày 09/12/2026.
+ARMS = ("raw_rep_filt",)
 _PATH_FIELDS = ("data_root", "ckpt_root")
 _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # Không băm đường dẫn/worker/tên run (không ảnh hưởng kết quả). grad_checkpointing: không đổi phép toán,
@@ -29,20 +27,23 @@ _HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "ru
 # Khóa thêm ngày 03/12/2026 (chống overfit FF++). Bằng giá trị mặc định thì không vào hash, để config_hash của mọi run
 # train trước đó (không có các khóa này) giữ nguyên.
 # Khóa arm 1-4 (06/12/2026, CompFFD/ablation_arms_design.md) cũng theo quy tắc này.
-NEW_DEFAULTS = {"peft": "lora", "feat_norm": False, "select_metric": "auc",
+# feat_norm, select_metric đã gỡ khỏi TrainConfig: ở giá trị mặc định chúng vốn không vào hash, nên config_hash của run
+# cũ giữ nguyên.
+NEW_DEFAULTS = {"peft": "lora",
                 "sampler": "epoch", "rep_label": 1.0, "strong_aug": False, "aug_manifest": "manifest_aug",
                 "mask_loss": False, "lambda_seg": 0.3, "lr_ln": 2e-5, "p_stress": 0.0, "stress_k": 0.35}
-PEFTS = ("lora", "ln", "lora+ln")
+PEFTS = ("lora", "lora+ln")
 SAMPLERS = ("epoch", "balanced")
 AUG_MANIFESTS = ("manifest_aug", "manifest_aug_blend")
-SELECT_METRICS = ("auc", "bce")
+# Khóa đã gỡ (09/12/2026) -> giá trị duy nhất còn được chấp nhận khi đọc config/run_info cũ (khóa bị bỏ đi).
+REMOVED_KEYS = {"feat_norm": False, "select_metric": "auc"}
 
 
 @dataclass(frozen=True)
 class TrainConfig:
     data_root: Path  # out_root của preprocessing (chứa manifest và ảnh)
     ckpt_root: Path = Path("checkpoints/clip")
-    arm: Literal["raw", "raw_rep", "raw_rep_filt"] = "raw"
+    arm: Literal["raw_rep_filt"] = "raw_rep_filt"
     run_name: str | None = None  # None -> dùng arm
     seed: int = 0
     # Backbone: đổi bằng config (backbones/<backbone>/<peft>/config.yaml), không sửa code. Xem ffd/backbone.py.
@@ -53,11 +54,8 @@ class TrainConfig:
     lora_alpha: int = 16
     lora_dropout: float = 0.0
     lora_targets: tuple = ("q_proj", "v_proj")
-    # Chống overfit (03/12/2026; nguồn: Yermakov và cs., arXiv 2503.19683, Bảng 4):
-    # peft "lora" = LoRA trên lora_targets (như cũ); "ln" = LN-tuning: chỉ mở LayerNorm của vision encoder
-    # (khóa lora_* bị bỏ qua). feat_norm: chuẩn hóa L2 đặc trưng CLS trước head.
+    # peft "lora" = LoRA trên lora_targets; "lora+ln" (Arm 4) = LoRA + mở mọi nn.LayerNorm (lr riêng lr_ln).
     peft: str = "lora"
-    feat_norm: bool = False
     image_mean: tuple = (0.48145466, 0.4578275, 0.40821073)  # chuẩn hóa ảnh của backbone (RGB [0, 1]); mặc định CLIP
     image_std: tuple = (0.26862954, 0.26130258, 0.27577711)
     tap_layers: tuple = ()
@@ -69,7 +67,6 @@ class TrainConfig:
     warmup_frac: float = 0.05
     max_epochs: int = 15  # ViT-L/v1: best epoch 4–8, dừng ở 8–13 -> cosine 30 epoch không kịp giảm lr (27/11)
     patience: int = 5
-    select_metric: str = "auc"  # chọn best.pt và đếm patience theo "auc" (AUC frame val, như cũ) hoặc "bce" (BCE val)
     p_jpeg: float = 0.5
     jpeg_q: int = 95
     # Arm 1-4 (06/12/2026): sampler cân bằng 16/8/8, nhãn mềm rep, StrongAug, manifest rep_blend, đầu mask patch,
@@ -90,9 +87,21 @@ class TrainConfig:
     eval_batch_size: int | None = None
 
 
+def drop_removed_keys(d: dict, where: str) -> dict:
+    """Bỏ khóa đã gỡ (REMOVED_KEYS) nếu mang giá trị duy nhất còn hỗ trợ; giá trị khác -> ValueError."""
+    d = dict(d)
+    for k, v in REMOVED_KEYS.items():
+        if k in d:
+            if d[k] != v:
+                raise ValueError(f"{where}: {k}={d[k]!r} không còn được hỗ trợ (đã gỡ 09/12/2026; chỉ {v!r})")
+            del d[k]
+    return d
+
+
 def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
     d = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     d.update(overrides or {})
+    d = drop_removed_keys(d, "config")
     names = {f.name for f in dataclasses.fields(TrainConfig)}
     unknown = set(d) - names
     if unknown:
@@ -119,10 +128,6 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
             raise ValueError(f"{k} phải có 3 giá trị (RGB){', đều > 0' if k == 'image_std' else ''}, nhận {v}")
     if cfg.peft not in PEFTS:
         raise ValueError(f"peft phải thuộc {PEFTS}, nhận {cfg.peft!r}")
-    if cfg.select_metric not in SELECT_METRICS:
-        raise ValueError(f"select_metric phải thuộc {SELECT_METRICS}, nhận {cfg.select_metric!r}")
-    if not isinstance(cfg.feat_norm, bool):
-        raise ValueError(f"feat_norm phải là true/false, nhận {cfg.feat_norm!r}")
     if cfg.sampler not in SAMPLERS:
         raise ValueError(f"sampler phải thuộc {SAMPLERS}, nhận {cfg.sampler!r}")
     if cfg.aug_manifest not in AUG_MANIFESTS:

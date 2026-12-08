@@ -204,45 +204,27 @@ def test_resolve_commit_from_cache_path(tmp_path, monkeypatch):
 
 def test_detector_params_all_arms(tiny):
     """Mọi arm: tham số train = LoRA + head; đầu ra chỉ có logit."""
-    for arm in ("raw", "raw_rep"):
+    from ffd.config import ARMS
+
+    for arm in ARMS:
         d = Detector(cfg(arm=arm), vision_config=tiny["vision_config"])
         names = [n for n, p in d.named_parameters() if p.requires_grad]
         assert names and all("lora_" in n or n.startswith("head.") for n in names)
         assert set(d(torch.randn(1, 3, 224, 224))) == {"logit"}
 
 
-def test_ln_tuning_freezes_all_but_layernorm(tiny):
-    d = Detector(cfg(peft="ln"), vision_config=tiny["vision_config"])
-    names = [n for n, p in d.named_parameters() if p.requires_grad]
-    assert names and all("norm" in n or n.startswith("head.") for n in names)  # pre_layrnorm, layer_norm1/2, post_layernorm
-    n_ln = sum(1 for m in d.trunk.modules() if isinstance(m, torch.nn.LayerNorm))
-    assert len([n for n in names if not n.startswith("head.")]) == 2 * n_ln
-    before = {n: p.detach().clone() for n, p in d.named_parameters() if not p.requires_grad}
-    opt = torch.optim.SGD([p for p in d.parameters() if p.requires_grad], lr=0.1)
-    loss, _ = d.head.loss(d(torch.randn(2, 3, 224, 224)), {"L0": torch.tensor([0.0, 1.0])})
-    loss.backward()
-    opt.step()
-    assert all(torch.equal(before[n], p) for n, p in d.named_parameters() if n in before)
-    assert d.no_decay_names() == {n for n in names if not n.startswith("head.")}
-
-
-def test_feat_norm_unit_cls(tiny):
-    d = Detector(cfg(feat_norm=True), vision_config=tiny["vision_config"]).eval()
-    seen = {}
-    d.head.register_forward_pre_hook(lambda m, a: seen.update(cls=a[0]["cls"]))  # trả None: không sửa đầu vào
-    out = d(torch.randn(3, 3, 224, 224))
-    assert torch.allclose(seen["cls"].norm(dim=-1), torch.ones(3), atol=1e-5) and torch.isfinite(out["logit"]).all()
-
-
-def test_trainable_roundtrip_ln(tiny):
+def test_trainable_roundtrip_lora_ln(tiny):
+    """peft "lora+ln": trainable_state_dict mang cả LoRA lẫn LayerNorm; nạp lại cho đúng logit (thay bản peft "ln" đã gỡ)."""
     torch.manual_seed(0)
-    d1 = Detector(cfg(peft="ln"), vision_config=tiny["vision_config"])
+    d1 = Detector(cfg(peft="lora+ln"), vision_config=tiny["vision_config"])
     torch.manual_seed(0)
-    d2 = Detector(cfg(peft="ln"), vision_config=tiny["vision_config"])
+    d2 = Detector(cfg(peft="lora+ln"), vision_config=tiny["vision_config"])
     with torch.no_grad():
         for p in d1.parameters():
             if p.requires_grad:
                 p.add_(torch.randn_like(p) * 0.1)
+    ln = {f"trunk.{n}" for n in d1.trunk.ln_param_names()}
+    assert ln and ln <= set(d1.trainable_state_dict())
     x = torch.randn(1, 3, 224, 224)
     assert not torch.allclose(d1(x)["logit"], d2(x)["logit"])
     d2.load_trainable(d1.trainable_state_dict())

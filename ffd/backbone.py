@@ -1,10 +1,9 @@
-"""Trunk vision đóng băng + phần học (LoRA qua peft, hoặc LN-tuning); trả CLS và patch token nhiều tầng.
+"""Trunk vision đóng băng + phần học (LoRA qua peft, Arm 4 thêm LayerNorm); trả CLS và patch token nhiều tầng.
 Backbone chọn hoàn toàn bằng config.
 
-`peft`: "lora" = LoRA trên `lora_targets` (như cũ). "ln" = LN-tuning: mọi trọng số đóng băng trừ weight/bias của
-các `nn.LayerNorm` trong vision encoder (pre/post layernorm và hai LN mỗi tầng), như Yermakov và cs.
-(arXiv 2503.19683, mục 3.4: "LN-Tuning ... unfreezes linear norm layers"). `self.attn_impl` ghi cách tính attention
-thực tế (sdpa/eager), để đo tốc độ.
+`peft`: "lora" = LoRA trên `lora_targets`. "lora+ln" (Arm 4) = LoRA + mở weight/bias của mọi `nn.LayerNorm` trong
+vision encoder (pre/post layernorm và hai LN mỗi tầng; LN-tuning theo Yermakov và cs., arXiv 2503.19683, mục 3.4).
+`self.attn_impl` ghi cách tính attention thực tế (sdpa/eager), để đo tốc độ.
 
 Khóa config quyết định backbone (xem `backbones/<backbone>/<peft>/config.yaml`):
 - `model_class`: tên class trong `transformers` (vd `CLIPVisionModel`, `Dinov2Model`, `ViTModel`).
@@ -124,11 +123,10 @@ class LoraTrunk(nn.Module):
             lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
                               target_modules=list(lora_targets), bias="none")
             self.base = get_peft_model(vit, lcfg)
-        elif peft == "ln" or peft == "lora+ln":
-            if peft == "lora+ln":  # Arm 4: LoRA như "lora", rồi mở thêm mọi nn.LayerNorm (lr riêng, xem train.build_param_groups)
-                lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
-                                  target_modules=list(lora_targets), bias="none")
-                vit = get_peft_model(vit, lcfg)
+        elif peft == "lora+ln":  # Arm 4: LoRA như "lora", rồi mở thêm mọi nn.LayerNorm (lr riêng, xem train.build_param_groups)
+            lcfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
+                              target_modules=list(lora_targets), bias="none")
+            vit = get_peft_model(vit, lcfg)
             n_ln = 0
             for m in vit.modules():
                 if isinstance(m, nn.LayerNorm):
@@ -136,14 +134,14 @@ class LoraTrunk(nn.Module):
                         p.requires_grad_(True)
                     n_ln += 1
             if n_ln == 0:
-                raise ValueError(f"peft='ln' nhưng {model_class} không có nn.LayerNorm")
+                raise ValueError(f"peft='lora+ln' nhưng {model_class} không có nn.LayerNorm")
             self.base = vit
         else:
-            raise ValueError(f"peft phải là 'lora', 'ln' hoặc 'lora+ln', nhận {peft!r}")
+            raise ValueError(f"peft phải là 'lora' hoặc 'lora+ln', nhận {peft!r}")
 
     def ln_param_names(self) -> set:
         """Tên (tương đối với trunk) các tham số LayerNorm đang được train (rỗng khi peft='lora')."""
-        if self.peft not in ("ln", "lora+ln"):
+        if self.peft != "lora+ln":
             return set()
         out = set()
         for mn, m in self.named_modules():
@@ -226,14 +224,3 @@ class LoraTrunk(nn.Module):
         patch = {l: (o.hidden_states[l] if l < L else out)[:, 1:] for l in self.tap_layers} if want else {}
         return {"cls": post(out[:, 0]), "patch": patch, "patch_last": out[:, 1:]}
 
-
-class NormalizedVision(nn.Module):
-    """Backbone đóng băng (không LoRA) nhận ảnh RGB [0, 1]; dùng cho cache đặc trưng (`ffd.features`)."""
-
-    def __init__(self, vit, image_mean, image_std):
-        super().__init__()
-        self.vit, self.norm = vit, Normalize(image_mean, image_std)
-        self.config = vit.config
-
-    def forward(self, pixel_values, **kw):
-        return self.vit(pixel_values=self.norm(pixel_values), **kw)

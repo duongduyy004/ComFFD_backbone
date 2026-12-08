@@ -24,7 +24,7 @@ import torch
 
 from . import metrics, tables
 from .backbone import cast_frozen_bf16
-from .config import TrainConfig, config_hash, run_name_of
+from .config import TrainConfig, config_hash, drop_removed_keys, run_name_of
 from .data import ffpp as D
 from .guards import allow_read
 from .io_utils import write_json_atomic, write_parquet_atomic
@@ -40,7 +40,7 @@ def _cfg_from_info(info: dict, data_root=None) -> TrainConfig:
     d = info.get("config")
     if not d:
         raise ValueError("run_info.json không có khóa 'config'; không dựng lại được Detector")
-    d = dict(d)
+    d = drop_removed_keys(d, "run_info.json")  # run cũ còn feat_norm/select_metric (giá trị mặc định)
     for k in ("data_root", "ckpt_root"):
         if d.get(k) is not None:
             d[k] = Path(d[k])
@@ -119,7 +119,7 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
             "max_epochs": cfg.max_epochs, "patience": cfg.patience, "p_jpeg": cfg.p_jpeg,
             "batch_size": cfg.batch_size, "seed": cfg.seed,
             "lora": {"r": cfg.lora_r, "alpha": cfg.lora_alpha, "targets": list(cfg.lora_targets)},
-            "peft": cfg.peft, "feat_norm": cfg.feat_norm, "select_metric": cfg.select_metric,
+            "peft": cfg.peft,
             # khóa Arm 1-4: Arm 0-4 cùng arm "raw_rep_filt", chỉ các khóa này phân biệt được chúng trong result.json
             "sampler": cfg.sampler, "rep_label": cfg.rep_label, "strong_aug": cfg.strong_aug,
             "aug_manifest": cfg.aug_manifest, "mask_loss": cfg.mask_loss, "lambda_seg": cfg.lambda_seg,

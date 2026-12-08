@@ -14,14 +14,13 @@ image_std: [0.26862954, 0.26130258, 0.27577711]
 lora_targets: [q_proj, v_proj] # tên module attention của backbone
 
 # ---- train ----
-arm: raw # raw | raw_rep (raw + mọi rep); `main` tự đặt từng arm. Seam/raw_aug đã bỏ 02/12/2026
+arm: raw_rep_filt # arm duy nhất (Arm 0-4 phân biệt bằng các khóa khác)
 run_name: null # null -> dùng tên arm
 seed: 0
-peft: lora # phải khớp tên thư mục (lora); LN-tuning ở ../ln/config.yaml
+peft: lora # lora | lora+ln (Arm 4)
 lora_r: 16
 lora_alpha: 16
 lora_dropout: 0.0
-feat_norm: false # true: chuẩn hóa L2 CLS trước head
 tap_layers: []
 head: binary
 batch_size: 32
@@ -30,7 +29,6 @@ weight_decay: 0.01
 warmup_frac: 0.05
 max_epochs: 15 # v1 (ViT-L) dừng ở epoch 8–13, best 4–8: 15 để cosine thực sự giảm lr
 patience: 3 # early stopping: metric chọn best không cải thiện quá 1e-4 trong 3 epoch liên tiếp
-select_metric: auc # auc | bce: metric FF++ val chọn best.pt và đếm patience. auc như v2; arm A1 dùng --set select_metric=bce
 p_jpeg: 0.5 # xác suất nén JPEG lúc train
 jpeg_q: 95 # chất lượng JPEG
 

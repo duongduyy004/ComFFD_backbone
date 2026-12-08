@@ -14,6 +14,7 @@ from ffd import train as T  # noqa: E402
 from ffd.config import TrainConfig  # noqa: E402
 from ffd.train import epoch_batches, is_better, train  # noqa: E402
 
+N_TRAIN, N_REAL, N_REP = 104, 16, 8  # tổng hợp: raw 96 ảnh (16 real) + rep giữ sau lọc 8/16 (frame 2, 3 mỗi tid)
 COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce", "val_acc", "val_precision", "val_recall",
         "val_f1", "frac_real", "frac_rep", "frac_jpeg", "seconds", "data_seconds", "val_seconds"]
 OLD_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
@@ -23,7 +24,7 @@ OLD_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
 @pytest.fixture
 def cfg_tiny(tiny, data_root, tmp_path):
     kw = {k: v for k, v in tiny.items() if k != "vision_config"}
-    return TrainConfig(data_root=data_root, ckpt_root=tmp_path / "ck", arm="raw", seed=0, batch_size=32,
+    return TrainConfig(data_root=data_root, ckpt_root=tmp_path / "ck", arm="raw_rep_filt", seed=0, batch_size=32,
                        max_epochs=3, patience=5, num_workers=0, **kw)
 
 
@@ -47,7 +48,7 @@ def scripted(monkeypatch, aucs, bce=0.5):
 
 def test_train_writes_outputs(cfg_tiny, tiny):
     d = run(cfg_tiny, tiny)
-    assert d == cfg_tiny.ckpt_root / "raw"
+    assert d == cfg_tiny.ckpt_root / "raw_rep_filt"
     log = pd.read_csv(d / "train_log.csv")
     assert list(log.columns) == COLS and len(COLS) == 16
     assert (log.data_seconds >= 0).all() and (log.val_seconds > 0).all()
@@ -56,18 +57,18 @@ def test_train_writes_outputs(cfg_tiny, tiny):
         assert log[c].notna().all() and ((log[c] >= 0) & (log[c] <= 1)).all(), c
     done = json.loads((d / "done.flag").read_text())
     assert (d / "best.pt").exists() and done["epochs_run"] == len(log) == 3
-    assert list(log.epoch) == [1, 2, 3] and list(log.step) == [3, 6, 9]  # 96 ảnh / 32 = 3 bước/epoch
-    assert done["total_steps"] == 9 and done["stopped_early"] is False
+    assert list(log.epoch) == [1, 2, 3] and list(log.step) == [4, 8, 12]  # ceil(104 ảnh / 32) = 4 bước/epoch
+    assert done["total_steps"] == 12 and done["stopped_early"] is False
     assert np.isfinite(log.train_loss).all() and (log.seconds > 0).all()
     assert ((log.val_auc_frame >= 0) & (log.val_auc_frame <= 1)).all()
-    assert (log.frac_real == 16 / 96).all() and (log.frac_rep == 0).all()
+    assert (log.frac_real == N_REAL / N_TRAIN).all() and (log.frac_rep == N_REP / N_TRAIN).all()
     best = torch.load(d / "best.pt", map_location="cpu", weights_only=False)
     assert set(best) == {"trainable", "epoch", "step", "auc_frame", "bce"} and best["epoch"] == done["best_epoch"]
     last = torch.load(d / "last.pt", map_location="cpu", weights_only=False)
     assert {"trainable", "optimizer", "scheduler", "rng", "epoch", "step", "best", "best_state",
             "bad_epochs"} <= set(last) and last["epoch"] == 3
     info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
-    assert info["model_commit"] == "local" and info["config"]["arm"] == "raw"
+    assert info["model_commit"] == "local" and info["config"]["arm"] == "raw_rep_filt"
 
 
 def test_epoch_visits_each_item_once():
@@ -88,7 +89,7 @@ def test_tie_break_by_bce():
 
 def test_early_stopping(cfg_tiny, tiny, monkeypatch):
     calls = scripted(monkeypatch, [0.6, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.9, 0.9, 0.9])
-    d = run(dataclasses.replace(cfg_tiny, max_epochs=10, batch_size=96), tiny)
+    d = run(dataclasses.replace(cfg_tiny, max_epochs=10, batch_size=N_TRAIN), tiny)  # 1 bước/epoch
     done = json.loads((d / "done.flag").read_text())
     assert len(calls) == 7 and done == {"epochs_run": 7, "best_epoch": 2, "stopped_early": True, "total_steps": 7}
     assert torch.load(d / "best.pt", map_location="cpu", weights_only=False)["epoch"] == 2
@@ -115,7 +116,7 @@ def test_resume_keeps_patience(cfg_tiny, tiny, monkeypatch, tmp_path):
     monkeypatch.setattr(T, "_atomic_save", save_then_stop)
     with pytest.raises(Stop):
         run(c, tiny)
-    d = c.ckpt_root / "raw"
+    d = c.ckpt_root / "raw_rep_filt"
     assert not (d / "done.flag").exists() and len(pd.read_csv(d / "train_log.csv")) == 3
     monkeypatch.setattr(T, "_atomic_save", save)
     with pytest.raises(FileExistsError):
@@ -135,7 +136,7 @@ def test_resume_keeps_patience(cfg_tiny, tiny, monkeypatch, tmp_path):
 def test_resume_with_old_11_col_log(cfg_tiny, tiny, monkeypatch, capsys):
     """Log cũ 11 cột (có frac_seam, trước 16/11): resume ghi lại header 16 cột hiện tại, ô thiếu để trống, cột
     frac_seam bị bỏ, epoch mới đủ chỉ số. In dòng epoch đúng mẫu."""
-    c = dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=96)
+    c = dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=N_TRAIN)
     save = T._atomic_save
 
     class Stop(Exception):
@@ -150,7 +151,7 @@ def test_resume_with_old_11_col_log(cfg_tiny, tiny, monkeypatch, capsys):
     with pytest.raises(Stop):
         run(c, tiny)
     monkeypatch.setattr(T, "_atomic_save", save)
-    p = c.ckpt_root / "raw" / "train_log.csv"
+    p = c.ckpt_root / "raw_rep_filt" / "train_log.csv"
     pd.read_csv(p).assign(frac_seam=0.0)[OLD_COLS].to_csv(p, index=False)  # giả lập log định dạng cũ
     run(c, tiny, resume=True)
     log = pd.read_csv(p)
@@ -158,25 +159,24 @@ def test_resume_with_old_11_col_log(cfg_tiny, tiny, monkeypatch, capsys):
     assert log.loc[0, ["val_acc", "val_precision", "val_recall", "val_f1"]].isna().all()
     assert log.loc[1, ["val_acc", "val_precision", "val_recall", "val_f1"]].between(0, 1).all()
     err = capsys.readouterr().err
-    assert re.search(r"\[raw\] epoch 2: loss \d+\.\d{4} \| val ACC \d\.\d{4} AUC \d\.\d{4} PREC \d\.\d{4} "
+    assert re.search(r"\[raw_rep_filt\] epoch 2: loss \d+\.\d{4} \| val ACC \d\.\d{4} AUC \d\.\d{4} PREC \d\.\d{4} "
                      r"REC \d\.\d{4} F1 \d\.\d{4} BCE \d+\.\d{4} \| best e\d+, bad \d+/5", err)
 
 
 def test_refuse_finished_run(cfg_tiny, tiny):
-    d = cfg_tiny.ckpt_root / "raw"
+    d = cfg_tiny.ckpt_root / "raw_rep_filt"
     d.mkdir(parents=True)
     (d / "result.json").write_text("{}")
     with pytest.raises(FileExistsError):
         run(cfg_tiny, tiny)
 
 
-def test_raw_rep_fracs(cfg_tiny, tiny):
-    """Dữ liệu tổng hợp: raw 96 ảnh (16 real), rep 16; dòng seam cũ trong manifest bị bỏ qua."""
+def test_raw_rep_filt_fracs(cfg_tiny, tiny):
+    """Dữ liệu tổng hợp: raw 96 ảnh (16 real), rep 16 -> lọc còn 8; dòng seam cũ trong manifest bị bỏ qua."""
     c = dataclasses.replace(cfg_tiny, max_epochs=1, p_jpeg=1.0)
-    raw = pd.read_csv(run(c, tiny) / "train_log.csv")
-    assert (raw.frac_rep == 0).all() and (raw.frac_jpeg == 1.0).all() and "frac_seam" not in raw.columns
-    aug = pd.read_csv(run(dataclasses.replace(c, arm="raw_rep"), tiny) / "train_log.csv")
-    assert (aug.frac_rep == 16 / 112).all() and (aug.frac_real == 16 / 112).all()
+    log = pd.read_csv(run(c, tiny) / "train_log.csv")
+    assert (log.frac_rep == N_REP / N_TRAIN).all() and (log.frac_real == N_REAL / N_TRAIN).all()
+    assert (log.frac_jpeg == 1.0).all() and "frac_seam" not in log.columns
 
 
 def test_nan_loss_writes_error(cfg_tiny, tiny, monkeypatch):
@@ -185,7 +185,7 @@ def test_nan_loss_writes_error(cfg_tiny, tiny, monkeypatch):
     monkeypatch.setattr(BinaryHead, "loss", lambda self, pred, tg: (pred["logit"].sum() * float("nan"), {}))
     with pytest.raises(FloatingPointError):
         run(cfg_tiny, tiny)
-    err = json.loads((cfg_tiny.ckpt_root / "raw" / "error.json").read_text(encoding="utf-8"))
+    err = json.loads((cfg_tiny.ckpt_root / "raw_rep_filt" / "error.json").read_text(encoding="utf-8"))
     assert err["epoch"] == 1 and err["step"] == 1 and err["video_ids"]
 
 
@@ -209,79 +209,39 @@ def test_score_frames_order(cfg_tiny, tiny):
 def test_stopped_early_false_when_patience_hits_at_max_epochs(cfg_tiny, tiny, monkeypatch):
     """Đủ patience đúng ở epoch cuối (= max_epochs) -> stopped_early False (dừng vì hết epoch)."""
     scripted(monkeypatch, [0.6, 0.6, 0.6])
-    d = run(dataclasses.replace(cfg_tiny, max_epochs=3, patience=2, batch_size=96), tiny)
+    d = run(dataclasses.replace(cfg_tiny, max_epochs=3, patience=2, batch_size=N_TRAIN), tiny)
     done = json.loads((d / "done.flag").read_text())
     assert done["epochs_run"] == 3 and done["stopped_early"] is False
 
 
 def test_train_with_spawn_worker(cfg_tiny, tiny):
     """Hồi quy spawn (Windows): DataLoader num_workers=1 phải pickle được dataset/worker_init_fn. 1 epoch, 1 bước."""
-    d = run(dataclasses.replace(cfg_tiny, max_epochs=1, num_workers=1, batch_size=96), tiny)
+    d = run(dataclasses.replace(cfg_tiny, max_epochs=1, num_workers=1, batch_size=N_TRAIN), tiny)
     assert json.loads((d / "done.flag").read_text())["epochs_run"] == 1
 
 
-# ---- arm raw_rep ----
-def test_train_aug_arms_record_aug_stats(cfg_tiny, tiny):
-    d = run(dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="raw_rep", max_epochs=1), tiny)
-    info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
-    assert info["aug_stats"] == {"n_rep": 16} and "arm_constants" not in info
+# ---- arm raw_rep_filt: aug_stats, arm_constants ----
+def test_train_records_aug_stats_and_arm_constants(cfg_tiny, tiny):
+    """tau_m = median mask_frac_final của 16 rep (0.02..0.08) = 0.05; giữ r >= 0.75 và mff >= 0.05 -> 8 rep."""
     d = run(dataclasses.replace(cfg_tiny, max_epochs=1), tiny)
-    assert "aug_stats" not in json.loads((d / "run_info.json").read_text(encoding="utf-8"))
-
-
-# ---- chống overfit: select_metric, peft ln (03/12/2026) ----
-def test_is_better_and_improved_bce():
-    assert T.is_better((0.90, 0.20), (0.99, 0.30), metric="bce")  # BCE thấp hơn thắng dù AUC thấp hơn
-    assert not T.is_better((0.99, 0.30), (0.90, 0.20), metric="bce")
-    assert T.is_better((0.95, 0.20), (0.90, 0.20 + 5e-5), metric="bce")  # hòa BCE -> AUC cao hơn
-    assert T.improved((0.5, 0.19), (0.5, 0.2), metric="bce") and not T.improved((0.9, 0.2), (0.5, 0.2), metric="bce")
-    assert T.is_better((0.99, 0.30), (0.90, 0.20)) and T.improved((0.99, 0.3), (0.9, 0.2))  # mặc định auc như cũ
-
-
-def test_select_metric_bce_picks_lowest_val_bce(cfg_tiny, tiny, monkeypatch):
-    """AUC tăng dần nhưng BCE thấp nhất ở epoch 1 -> best.pt epoch 1, dừng sau patience epoch không giảm BCE."""
-    scripted(monkeypatch, [0.90, 0.95, 0.99, 0.995], bce=[0.10, 0.20, 0.30, 0.40])
-    c = dataclasses.replace(cfg_tiny, select_metric="bce", max_epochs=4, patience=2, batch_size=96)
-    d = run(c, tiny)
-    done = json.loads((d / "done.flag").read_text())
-    assert done["best_epoch"] == 1 and done["epochs_run"] == 3 and done["stopped_early"] is True
-    assert torch.load(d / "best.pt", map_location="cpu", weights_only=False)["bce"] == 0.10
-
-
-def test_ln_tuning_trains_only_layernorm_and_head(cfg_tiny, tiny):
-    c = dataclasses.replace(cfg_tiny, peft="ln", max_epochs=1, batch_size=96)
-    d = run(c, tiny)
-    sd = torch.load(d / "best.pt", map_location="cpu", weights_only=False)["trainable"]
-    assert sd and all("norm" in k or k.startswith("head.") for k in sd)  # pre_layrnorm, layer_norm1/2, post_layernorm
-    assert not any("lora_" in k for k in sd)
     info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
-    assert info["config"]["peft"] == "ln" and info["n_trainable"] == sum(v.numel() for v in sd.values())
-    assert "attn_implementation" in info
+    assert info["aug_stats"] == {"n_rep": N_REP, "tau_m": pytest.approx(0.05), "n_rep_before": 16,
+                                 "n_rep_kept": N_REP}
+    assert info["arm_constants"] == {"filter_min_r": 0.75, "filter_mask": "median_rep"}
 
 
-def test_ln_tuning_layernorm_has_no_weight_decay(cfg_tiny, tiny, monkeypatch):
-    seen = {}
-    orig = torch.optim.AdamW
-
-    def spy(groups, **kw):
-        seen["groups"] = groups
-        return orig(groups, **kw)
-
-    monkeypatch.setattr(torch.optim, "AdamW", spy)
-    run(dataclasses.replace(cfg_tiny, peft="ln", max_epochs=1, batch_size=96), tiny)
-    g = seen["groups"]
-    assert len(g) == 2 and g[1]["weight_decay"] == 0.0 and g[0]["weight_decay"] == cfg_tiny.weight_decay
-    assert len(g[0]["params"]) == 2  # chỉ head (weight, bias)
-    seen.clear()
-    run(dataclasses.replace(cfg_tiny, run_name="lora1", max_epochs=1, batch_size=96), tiny)
-    assert len(seen["groups"]) == 1  # LoRA: một nhóm như cũ
+def test_improved_by_auc_only():
+    """improved chỉ theo AUC (> tol); hòa AUC mà BCE tốt hơn: is_better True nhưng không reset patience."""
+    assert T.is_better((0.99, 0.30), (0.90, 0.20)) and T.improved((0.99, 0.3), (0.9, 0.2))
+    assert T.is_better((0.90 + 5e-5, 0.10), (0.90, 0.20)) and not T.improved((0.90 + 5e-5, 0.10), (0.90, 0.20))
+    assert T.improved((0.5, 0.9), None) and not T.improved((0.5, 0.1), (0.9, 0.2))
 
 
 def test_epoch_sampler_matches_set_epoch(data_root):
     """Chỉ số (epoch, i) cho đúng ảnh như set_epoch(epoch) + i: persistent worker không đổi dữ liệu."""
     from ffd.data.trainset import TrainList
 
-    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
     s = T.EpochBatchSampler(len(ds), 32, 0)
     s.set_epoch(3)
     assert [list(b) for b in s] == [[(3, i) for i in b] for b in T.epoch_batches(len(ds), 32, 0, 3)]
@@ -295,8 +255,8 @@ def test_epoch_sampler_matches_set_epoch(data_root):
 
 def test_persistent_workers_same_result(cfg_tiny, tiny):
     """num_workers = 1 (worker sống qua 2 epoch) cho cùng train_loss với num_workers = 0."""
-    a = pd.read_csv(run(dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=96), tiny) / "train_log.csv")
-    b = pd.read_csv(run(dataclasses.replace(cfg_tiny, run_name="w1", num_workers=1, max_epochs=2, batch_size=96),
+    a = pd.read_csv(run(dataclasses.replace(cfg_tiny, max_epochs=2, batch_size=N_TRAIN), tiny) / "train_log.csv")
+    b = pd.read_csv(run(dataclasses.replace(cfg_tiny, run_name="w1", num_workers=1, max_epochs=2, batch_size=N_TRAIN),
                         tiny) / "train_log.csv")
     assert np.allclose(a.train_loss, b.train_loss, rtol=1e-5) and np.allclose(a.val_auc_frame, b.val_auc_frame)
 
@@ -366,7 +326,7 @@ def test_balanced_occ_increments_and_seeds_differ(data_root, monkeypatch):
         return orig(img, rng, *a, **k)
 
     monkeypatch.setattr(TS, "train_transform", spy)
-    ds = TrainList(data_root, "raw", 0, 0.5, 95)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
     ds[(1, 3)], ds[(1, 3, 0)], ds[(1, 3, 1)], ds[(1, 3, 2)]
     assert states[0] == states[1] and len({states[1], states[2], states[3]}) == 3
 
@@ -382,7 +342,7 @@ def test_quota_rounding_and_invalid_quota_raise():
 def test_trainlist_int_key_unchanged(data_root):
     from ffd.data.trainset import TrainList
 
-    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95)
+    ds = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
     ds.set_epoch(2)
     a, b, c = ds[5], ds[(2, 5)], ds[(2, 5, 0)]
     assert torch.equal(a["image"], b["image"]) and torch.equal(a["image"], c["image"]) and a["jpeg"] == c["jpeg"]
@@ -404,8 +364,8 @@ def test_balanced_small_group_resamples():
 
 
 def test_train_uses_balanced_sampler(cfg_tiny, tiny):
-    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="bal", sampler="balanced", max_epochs=2)
-    d = run(c, tiny)  # raw_rep tổng hợp: 112 ảnh -> 4 batch/epoch như Arm 0
+    c = dataclasses.replace(cfg_tiny, run_name="bal", sampler="balanced", max_epochs=2)
+    d = run(c, tiny)  # raw_rep_filt tổng hợp: 104 ảnh -> ceil(104/32) = 4 batch/epoch như Arm 0
     log = pd.read_csv(d / "train_log.csv")
     assert (log.frac_real == 0.5).all() and (log.frac_rep == 0.25).all()
     assert json.loads((d / "done.flag").read_text())["total_steps"] == 2 * 4
@@ -431,7 +391,7 @@ def test_train_arm2_reads_blend_manifest(cfg_tiny, tiny, tmp_path):
 
 
 def test_train_step_with_mask_loss_runs(cfg_tiny, tiny):
-    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="m3", mask_loss=True, lambda_seg=0.3, max_epochs=1)
+    c = dataclasses.replace(cfg_tiny, run_name="m3", mask_loss=True, lambda_seg=0.3, max_epochs=1)
     d = run(c, tiny)
     log = pd.read_csv(d / "train_log.csv")
     assert len(log) == 1 and np.isfinite(log.train_loss).all()
@@ -461,8 +421,6 @@ def test_lora_only_groups_unchanged(tiny):
     m, g = _opt_groups(tiny, peft="lora", lr=1e-4, weight_decay=0.01)
     assert len(g) == 1 and set(g[0]) == {"params", "weight_decay"} and g[0]["weight_decay"] == 0.01
     assert [id(p) for p in g[0]["params"]] == [id(p) for _, p in m.named_parameters() if p.requires_grad]
-    m, g = _opt_groups(tiny, peft="ln")
-    assert len(g) == 2 and all(set(x) == {"params", "weight_decay"} for x in g) and g[1]["weight_decay"] == 0.0
 
 
 def test_mask_head_in_lr_group_and_param_count_matches(tiny):
@@ -472,9 +430,8 @@ def test_mask_head_in_lr_group_and_param_count_matches(tiny):
     assert g[0]["lr"] == 1e-4
     assert mh <= {id(p) for p in g[0]["params"]} and not mh & {id(p) for p in g[1]["params"]}
     assert sum(p.numel() for x in g for p in x["params"]) == sum(p.numel() for p in m.parameters() if p.requires_grad)
-    for kw in ({"peft": "lora", "mask_loss": True}, {"peft": "ln", "mask_loss": True}):  # mask_head không bao giờ rơi
-        m, g = _opt_groups(tiny, **kw)
-        assert sum(len(x["params"]) for x in g) == sum(1 for p in m.parameters() if p.requires_grad)
+    m, g = _opt_groups(tiny, peft="lora", mask_loss=True)  # mask_head không bao giờ rơi
+    assert sum(len(x["params"]) for x in g) == sum(1 for p in m.parameters() if p.requires_grad)
 
 
 def test_train_lora_ln_runs_three_opt_groups(cfg_tiny, tiny):
@@ -483,7 +440,10 @@ def test_train_lora_ln_runs_three_opt_groups(cfg_tiny, tiny):
     ck = torch.load(d / "last.pt", map_location="cpu", weights_only=False)
     assert [g["initial_lr"] for g in ck["optimizer"]["param_groups"]] == [1e-4, 2e-5]  # cosine giữ tỉ lệ lr
     assert ck["epoch"] == 2
-    assert (d / "best.pt").exists()
+    sd = torch.load(d / "best.pt", map_location="cpu", weights_only=False)["trainable"]
+    assert any("lora_" in k for k in sd) and any("norm" in k for k in sd) and any(k.startswith("mask_head.") for k in sd)
+    info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
+    assert info["n_trainable"] == sum(v.numel() for v in sd.values()) and "attn_implementation" in info
 
 
 def test_draw_stress_mask_never_real_and_rng_neutral_at_zero():
@@ -512,17 +472,17 @@ def test_real_rows_never_stressed_and_stressed_rows_zero_mask_weight(cfg_tiny, t
 
     monkeypatch.setattr(T, "draw_stress_mask", spy_draw)
     monkeypatch.setattr(T, "mask_loss", spy_ml)
-    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="a4b", peft="lora+ln", mask_loss=True, p_stress=1.0,
+    c = dataclasses.replace(cfg_tiny, run_name="a4b", peft="lora+ln", mask_loss=True, p_stress=1.0,
                             stress_k=0.35, max_epochs=1)
     run(c, tiny)
-    assert len(pairs) == len(mw) == 4
+    assert len(pairs) == len(mw) == 4  # ceil(104 / 32) = 4 batch
     for (lab, sm), w in zip(pairs, mw):
         assert not (sm & (lab == 0)).any() and sm.any()  # real không bao giờ bị stress
         assert (w[sm] == 0).all()  # hàng bị stress: mask_w = 0
         assert (w[~sm & (lab == 0)] == 1).all()
 
 
-# ---- sau review: nhóm seed riêng, stress tất định theo batch, frac_jpeg, balanced+raw ----
+# ---- sau review: nhóm seed riêng, stress tất định theo batch, frac_jpeg ----
 def test_balanced_groups_use_independent_permutations():
     g = np.array(["real"] * 20 + ["fake"] * 20 + ["rep"] * 20)
     s = T.BalancedEpochBatchSampler(g, 32, 0, QUOTA, n_batches=5)  # fake, rep cùng cỡ 20: không được cùng hoán vị
@@ -553,20 +513,8 @@ def test_stress_noise_reproducible_per_batch_seed(tiny):
     assert torch.equal(a, b) and not torch.equal(a, c)
 
 
-def test_balanced_with_raw_arm_uses_half_real_half_fake(cfg_tiny, tiny):
-    g = np.array(["real"] * 20 + ["fake"] * 60)
-    s = T.BalancedEpochBatchSampler(g, 32, 0, T.BALANCED_RAW_QUOTA, n_batches=3)
-    assert s.counts == {"real": 16, "fake": 16}
-    assert all(sum(g[i] == "real" for i in b) == 16 and sum(g[i] == "fake" for i in b) == 16 for b in s.batches)
-    c = dataclasses.replace(cfg_tiny, sampler="balanced", arm="raw", run_name="raw_bal", strong_aug=True, max_epochs=2)
-    d = run(c, tiny)
-    log = pd.read_csv(d / "train_log.csv")
-    assert (log.frac_real == 0.5).all() and (log.frac_rep == 0.0).all()
-    assert log.frac_jpeg.isna().all()
-
-
 def test_frac_jpeg_blank_when_strong_aug(cfg_tiny, tiny):
-    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="sa", strong_aug=True, max_epochs=1)
+    c = dataclasses.replace(cfg_tiny, run_name="sa", strong_aug=True, max_epochs=1)
     assert pd.read_csv(run(c, tiny) / "train_log.csv").frac_jpeg.isna().all()
     c0 = dataclasses.replace(cfg_tiny, run_name="nosa", max_epochs=1, p_jpeg=1.0)
     assert (pd.read_csv(run(c0, tiny) / "train_log.csv").frac_jpeg == 1.0).all()
