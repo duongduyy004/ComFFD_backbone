@@ -172,12 +172,13 @@ def test_numeric_arm_keys_reject_strings_and_bools_with_valueerror(tmp_path):
                 load_train_config(wr(tmp_path), {k: bad})
 
 
-def test_balanced_sampler_needs_rep_arm(tmp_path):
-    with pytest.raises(ValueError, match="balanced"):
-        load_train_config(wr(tmp_path), {"sampler": "balanced", "arm": "raw"})
+def test_balanced_sampler_allowed_for_raw_and_rep_arms(tmp_path):
+    assert load_train_config(wr(tmp_path), {"sampler": "balanced", "arm": "raw"}).sampler == "balanced"
     assert load_train_config(wr(tmp_path), {"sampler": "balanced", "arm": "raw_rep"}).sampler == "balanced"
+    assert load_train_config(wr(tmp_path), {"sampler": "balanced", "arm": "raw_rep_filt"}).sampler == "balanced"
 
 
 def test_sampler_changes_hash_at_fixed_arm(tmp_path):
-    a = config_hash(load_train_config(wr(tmp_path), {"arm": "raw_rep"}))
-    assert a != config_hash(load_train_config(wr(tmp_path), {"arm": "raw_rep", "sampler": "balanced"}))
+    for arm in ("raw", "raw_rep"):
+        a = config_hash(load_train_config(wr(tmp_path), {"arm": arm}))
+        assert a != config_hash(load_train_config(wr(tmp_path), {"arm": arm, "sampler": "balanced"}))

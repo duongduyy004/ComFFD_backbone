@@ -60,6 +60,7 @@ LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "frac_real", "frac_rep", "frac_jpeg", "seconds", "data_seconds", "val_seconds"]
 TOL = 1e-4
 BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32 (Arm 1+)
+BALANCED_RAW_QUOTA = {"real": 0.5, "fake": 0.5}  # 16/16 ở batch 32 (arm="raw", sampler="balanced")
 
 
 def is_better(new, best, tol: float = TOL, metric: str = "auc") -> bool:
@@ -347,8 +348,6 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         raise RuntimeError("Không có CUDA: train cần GPU (allow_cpu=True chỉ dành cho test).")
     device = torch.device(device or ("cuda" if has_cuda else "cpu"))
 
-    if cfg.sampler == "balanced" and cfg.arm == "raw":  # kiểm trước khi tạo thư mục run / run_info
-        raise ValueError("sampler 'balanced' cần ảnh rep (arm raw_rep hoặc raw_rep_filt), arm 'raw' không có nhóm rep")
     d = prepare_run_dir(cfg, resume=resume, force=force)
     if resume and not (d / "last.pt").exists():
         raise FileNotFoundError(f"Không có last.pt để resume trong {d}")
@@ -385,9 +384,10 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     if n == 0:
         raise ValueError("Tập train rỗng")
     if cfg.sampler == "balanced":
-        # Số batch/epoch = Arm 0 (raw + rep đã lọc) để bước tối ưu, cosine, patience khớp Arm 0
+        # Số batch/epoch = Arm 0 (raw + rep đã lọc; hoặc raw với arm="raw") để bước tối ưu, cosine, patience khớp
         groups = np.where(labels == 0, "real", np.where(sources == "rep", "rep", "fake"))
-        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, BALANCED_QUOTA,
+        quota = BALANCED_RAW_QUOTA if cfg.arm == "raw" else BALANCED_QUOTA
+        sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, quota,
                                             math.ceil(ds.n_arm0 / cfg.batch_size))
     else:
         sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)

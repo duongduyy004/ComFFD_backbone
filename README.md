@@ -161,7 +161,7 @@ tiếp (resume); chưa có gì thì train mới. Run cũ có `config_hash` khác
 Lệnh lẻ (khi cần):
 
 ```powershell
-python -m ffd.cli train --config $cfg --set arm=raw_rep [--resume | --force]   # một run; không dùng cả hai cờ
+python -m ffd.cli train --config $cfg --set arm=raw_rep [--resume | --force] [--no-eval]   # một run (tự động eval sau khi train xong)
 python -m ffd.cli eval --run backbones/clip_vit_b16/lora/checkpoints/raw [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]
 python -m ffd.videoboot --config $cfg --base raw --arms raw_rep
 python -m ffd.realfp --config $cfg --a raw --b raw_rep
@@ -292,12 +292,14 @@ chỉ được đọc khi eval `best.pt`. **Không chỉnh gì sau khi xem test.
 Thiết kế: `../ablation_arms_design.md`. Arm 0 = `raw_rep_filt` (config L14 + `--set arm=raw_rep_filt`). Arm 1–4 cộng dồn
 (YAML sau kế thừa khóa của YAML trước), mỗi arm một YAML trong `backbones/clip_vit_l14/lora/`; Arm 5 là hậu xử lý, không train.
 
-| Arm | YAML | Khóa mới so với arm trước |
+| Arm | YAML (`strong_aug: true`, `sampler: balanced`) | Khóa chính / Khóa mới so với arm trước |
 |---|---|---|
-| 1 | `backbones/clip_vit_l14/lora/arm1_rep_filt_bal.yaml` | `sampler: balanced` (batch 16/8/8, độ dài epoch = Arm 0), `rep_label: 0.9`, `strong_aug: true` |
-| 2 | `backbones/clip_vit_l14/lora/arm2_rep_filt_blend.yaml` | `aug_manifest: manifest_aug_blend` (rep dựng lại bằng `preprocessing/build_rep_blend.py`) |
-| 3 | `backbones/clip_vit_l14/lora/arm3_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ ở inference) |
-| 4 | `backbones/clip_vit_l14/lora/arm4_rep_filt_stress.yaml` | `peft: lora+ln`, `lr_ln: 2e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
+| Baseline 1 | `backbones/clip_vit_l14/lora/raw.yaml` | `arm: raw`, `sampler: balanced` (16/16), `strong_aug: true` |
+| Baseline 2 | `backbones/clip_vit_l14/lora/raw_rep.yaml` | `arm: raw_rep`, `sampler: balanced` (16/8/8), `rep_label: 0.9`, `strong_aug: true` |
+| 1 | `backbones/clip_vit_l14/lora/raw_rep_filt.yaml` | `arm: raw_rep_filt`, `sampler: balanced` (batch 16/8/8, độ dài epoch = Arm 0), `rep_label: 0.9`, `strong_aug: true` |
+| 2 | `backbones/clip_vit_l14/lora/raw_rep_filt_blend.yaml` | `aug_manifest: manifest_aug_blend` (rep dựng lại bằng `preprocessing/build_rep_blend.py`) |
+| 3 | `backbones/clip_vit_l14/lora/raw_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ ở inference) |
+| 4 | `backbones/clip_vit_l14/lora/raw_rep_filt_stress.yaml` | `peft: lora+ln`, `lr_ln: 2e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
 | 5 | (không có YAML) | `calib`: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
 
 Thứ tự trước Arm 2 (trong `preprocessing/`, venv preprocessing; `<out_root>` = `data_root` của config):
@@ -308,12 +310,21 @@ python build_rep_blend.py <out_root>                  # dry-run: chỉ đếm, k
 python build_rep_blend.py <out_root> --write          # ghi ffpp/aug_blend/, manifest_aug_blend.parquet, rep_blend_report.json
 ```
 
-Mỗi arm 1–4 (trong `detector/`; N = 1..4, tên file như bảng trên):
+Mỗi arm (trong `detector/`; `train` tự động chạy `eval` sau khi train xong, thêm `--no-eval` nếu chỉ muốn train):
 
 ```powershell
-python -m ffd.cli train --config backbones/clip_vit_l14/lora/armN_*.yaml
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw.yaml
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt_blend.yaml
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt_mask.yaml
+python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt_stress.yaml
+
+# Chạy eval lẻ (nếu dùng --no-eval hoặc cần chấm lại với --force; thay <run_name> bằng tên arm)
 python -m ffd.cli eval --run backbones/clip_vit_l14/lora/checkpoints/<run_name>
-python -m ffd.cli calib --run backbones/clip_vit_l14/lora/checkpoints/<run_name>   # Arm 5, không cần GPU
+
+# Arm 5 (không cần GPU; thay <run_name> bằng tên arm tương ứng)
+python -m ffd.cli calib --run backbones/clip_vit_l14/lora/checkpoints/<run_name>
 ```
 
 `calib` cần `scores_val.parquet` (eval mặc định chấm cả val) và ghi `result_calib.json`; Celeb-DF và FF++ test chỉ được áp

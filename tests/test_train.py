@@ -553,11 +553,16 @@ def test_stress_noise_reproducible_per_batch_seed(tiny):
     assert torch.equal(a, b) and not torch.equal(a, c)
 
 
-def test_balanced_with_raw_arm_fails_before_creating_run_dir(cfg_tiny, tiny):
-    c = dataclasses.replace(cfg_tiny, sampler="balanced", arm="raw", run_name="bad")
-    with pytest.raises(ValueError, match="balanced"):
-        run(c, tiny)
-    assert not (c.ckpt_root / "bad").exists()
+def test_balanced_with_raw_arm_uses_half_real_half_fake(cfg_tiny, tiny):
+    g = np.array(["real"] * 20 + ["fake"] * 60)
+    s = T.BalancedEpochBatchSampler(g, 32, 0, T.BALANCED_RAW_QUOTA, n_batches=3)
+    assert s.counts == {"real": 16, "fake": 16}
+    assert all(sum(g[i] == "real" for i in b) == 16 and sum(g[i] == "fake" for i in b) == 16 for b in s.batches)
+    c = dataclasses.replace(cfg_tiny, sampler="balanced", arm="raw", run_name="raw_bal", strong_aug=True, max_epochs=2)
+    d = run(c, tiny)
+    log = pd.read_csv(d / "train_log.csv")
+    assert (log.frac_real == 0.5).all() and (log.frac_rep == 0.0).all()
+    assert log.frac_jpeg.isna().all()
 
 
 def test_frac_jpeg_blank_when_strong_aug(cfg_tiny, tiny):

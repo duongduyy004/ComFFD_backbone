@@ -114,12 +114,12 @@ def test_eval_pilot_run_only_val(tmp_path):
 
 
 # ---- Arm 1-5: YAML và lệnh chạy (06/12/2026) ----
-ARM_YAMLS = ["arm1_rep_filt_bal", "arm2_rep_filt_blend", "arm3_rep_filt_mask", "arm4_rep_filt_stress"]
+ARM_YAMLS = ["raw_rep_filt", "raw_rep_filt_blend", "raw_rep_filt_mask", "raw_rep_filt_stress"]
 INTRODUCES = {  # khóa mỗi arm được phép đổi so với arm liền trước (ngoài run_name) và khóa bắt buộc phải đổi
-    "arm1_rep_filt_bal": ({"arm", "sampler", "rep_label", "strong_aug"}, {"sampler", "rep_label", "strong_aug"}),
-    "arm2_rep_filt_blend": ({"aug_manifest"}, {"aug_manifest"}),
-    "arm3_rep_filt_mask": ({"mask_loss", "lambda_seg"}, {"mask_loss"}),
-    "arm4_rep_filt_stress": ({"peft", "lr_ln", "p_stress", "stress_k"}, {"peft", "p_stress"}),
+    "raw_rep_filt": ({"arm", "sampler", "rep_label", "strong_aug"}, {"sampler", "rep_label", "strong_aug"}),
+    "raw_rep_filt_blend": ({"aug_manifest"}, {"aug_manifest"}),
+    "raw_rep_filt_mask": ({"mask_loss", "lambda_seg"}, {"mask_loss"}),
+    "raw_rep_filt_stress": ({"peft", "lr_ln", "p_stress", "stress_k"}, {"peft", "p_stress"}),
 }
 
 
@@ -156,3 +156,74 @@ def test_readme_lists_arm_commands():
     for s in ("ffd.cli eval --run", "ffd.cli calib --run", "build_rep_blend.py", "--check", "--write"):
         assert s in text, s
     assert text.index("--check") < text.index("--write")  # đúng thứ tự: kiểm, dry-run, rồi ghi
+
+
+def test_strong_aug_baseline_yamls_load():
+    from pathlib import Path
+
+    from ffd.config import config_hash, load_train_config
+
+    root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
+    want = {
+        "raw": ("raw", "balanced"),
+        "raw_rep": ("raw_rep", "balanced"),
+    }
+    cfgs = []
+    for name, (arm, sampler) in want.items():
+        c = load_train_config(root / f"{name}.yaml")
+        assert c.run_name == name and c.arm == arm and c.sampler == sampler and c.strong_aug is True
+        cfgs.append(c)
+    arm1 = load_train_config(root / "raw_rep_filt.yaml")
+    assert len({config_hash(c) for c in [*cfgs, arm1]}) == len(cfgs) + 1
+
+
+def test_cli_train_auto_runs_eval(tmp_path, monkeypatch):
+    import ffd.cli as C
+    import ffd.evaluate as E
+    import ffd.train as T
+
+    cfg_p = _cfg(tmp_path)
+    calls = []
+
+    def fake_train(cfg, *, resume=False, force=False):
+        calls.append(("train", cfg.run_name, resume, force))
+        return tmp_path / "ck" / (cfg.run_name or cfg.arm)
+
+    def fake_eval(run, *, datasets=None):
+        calls.append(("eval", run, datasets))
+        return run / "result.json"
+
+    monkeypatch.setattr(T, "train", fake_train)
+    monkeypatch.setattr(E, "evaluate_run", fake_eval)
+
+    assert C.main(["train", "--config", str(cfg_p)]) == 0
+    assert calls == [
+        ("train", None, False, False),
+        ("eval", tmp_path / "ck" / "raw", C.EVAL_DATASETS),
+    ]
+
+    calls.clear()
+    assert C.main(["train", "--config", str(cfg_p), "--no-eval"]) == 0
+    assert calls == [("train", None, False, False)]
+
+    calls.clear()
+    assert C.main(["train", "--config", str(cfg_p), "--set", "run_name=pilot/x"]) == 0
+    assert calls == [
+        ("train", "pilot/x", False, False),
+        ("eval", tmp_path / "ck" / "pilot/x", ("val",)),
+    ]
+
+
+def test_cli_train_auto_eval_error_clean_exit(tmp_path, monkeypatch):
+    import ffd.cli as C
+    import ffd.evaluate as E
+    import ffd.train as T
+
+    monkeypatch.setattr(T, "train", lambda cfg, *, resume=False, force=False: tmp_path / "ck" / "raw")
+
+    def boom(run, *, datasets=None):
+        raise ValueError("hash lệch")
+
+    monkeypatch.setattr(E, "evaluate_run", boom)
+    with pytest.raises(SystemExit, match="Lỗi eval: hash lệch"):
+        C.main(["train", "--config", str(_cfg(tmp_path))])

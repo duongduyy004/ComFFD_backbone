@@ -55,10 +55,27 @@ def _cmd_main(a):
 
 
 def _cmd_train(a):
+    import gc
+
+    from .config import run_name_of
     from .train import train
 
     cfg = _load_cfg(a.config, a.set)
-    print(train(cfg, resume=a.resume, force=a.force))  # không allow_cpu
+    run = train(cfg, resume=a.resume, force=a.force)  # không allow_cpu
+    print(run)
+    if a.no_eval:
+        return
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+    from .evaluate import evaluate_run
+
+    datasets = ("val",) if str(run_name_of(cfg)).startswith("pilot/") else EVAL_DATASETS
+    try:
+        print(evaluate_run(run, datasets=datasets))
+    except ValueError as e:
+        raise SystemExit(f"Lỗi eval: {e}") from e
 
 
 EVAL_DATASETS = ("val", "ffpp_test", "celebdf")
@@ -155,9 +172,10 @@ def build_parser() -> argparse.ArgumentParser:
     m = with_config("main", _cmd_main, "train + eval raw, raw_rep (arm đã có result.json thì bỏ qua) "
                     "-> videoboot, realfp, summary.{json,md} theo tiêu chí ghi trước")
     m.add_argument("--B", type=int, default=4000, help="số vòng bootstrap")
-    t = with_config("train", _cmd_train, "train một run (<ckpt_root>/<run_name>)")
+    t = with_config("train", _cmd_train, "train và tự động eval best.pt của một run (<ckpt_root>/<run_name>)")
     t.add_argument("--resume", action="store_true", help="chạy tiếp từ last.pt")
     t.add_argument("--force", action="store_true", help="xóa kết quả cũ của run rồi chạy lại")
+    t.add_argument("--no-eval", action="store_true", help="chỉ train, bỏ qua bước tự động eval sau khi train xong")
     s = with_config("smoke", _cmd_smoke, "vài bước train backbone thật trên GPU: giây/bước, VRAM đỉnh, ảnh mẫu")
     s.add_argument("--steps", type=int, default=50)
 

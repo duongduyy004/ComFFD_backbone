@@ -1,6 +1,5 @@
-# Arm 2 (CompFFD/ablation_arms_design.md): Arm 1 + rep_blend (color matching + ghép mềm/Poisson, nhãn/trọng số mềm theo manifest).
-# Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/arm2_rep_filt_blend.yaml
-# Chưa chạy thử trên GPU.
+# Đối chứng FF++ raw + batch cân bằng 16 Real : 16 Fake + StrongAug (so sánh 1-đối-1 với raw_rep_filt).
+# Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw.yaml
 data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_l14/lora/checkpoints
 
@@ -11,8 +10,8 @@ image_mean: [0.48145466, 0.4578275, 0.40821073]
 image_std: [0.26862954, 0.26130258, 0.27577711]
 lora_targets: [q_proj, v_proj]
 
-arm: raw_rep_filt
-run_name: arm2_rep_filt_blend
+arm: raw
+run_name: raw
 seed: 0
 peft: lora
 lora_r: 16
@@ -31,11 +30,8 @@ select_metric: auc
 p_jpeg: 0.5 # bị bỏ qua khi strong_aug: true (StrongAug đã có JPEG)
 jpeg_q: 95
 
-# ---- Arm 1 ----
 sampler: balanced
-rep_label: 0.9
 strong_aug: true
-aug_manifest: manifest_aug_blend # cần chạy preprocessing/build_rep_blend.py --write trước
 
 grad_checkpointing: false
 num_workers: 4

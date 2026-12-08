@@ -1,5 +1,5 @@
-# Arm 3 (CompFFD/ablation_arms_design.md): Arm 2 + đầu mask phụ trên patch token (loss = cls + 0.3 * (BCE + Dice)).
-# Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/arm3_rep_filt_mask.yaml
+# Arm 3 (CompFFD/ablation_arms_design.md): raw_rep_filt_blend + đầu mask phụ trên patch token (loss = cls + 0.3 * (BCE + Dice)).
+# Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt_mask.yaml
 # Chưa chạy thử trên GPU.
 data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_l14/lora/checkpoints
@@ -12,7 +12,7 @@ image_std: [0.26862954, 0.26130258, 0.27577711]
 lora_targets: [q_proj, v_proj]
 
 arm: raw_rep_filt
-run_name: arm3_rep_filt_mask
+run_name: raw_rep_filt_mask
 seed: 0
 peft: lora
 lora_r: 16
