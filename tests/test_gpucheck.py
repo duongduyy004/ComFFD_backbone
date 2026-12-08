@@ -40,7 +40,7 @@ def test_run_tree_passes_absolute_paths(monkeypatch, tmp_path):
     seen = {}
 
     def fake_run(args, cwd, **kw):
-        seen["args"], seen["cwd"] = args, cwd
+        seen["args"], seen["cwd"], seen["env"] = args, cwd, kw["env"]
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.chdir(tmp_path)
@@ -49,3 +49,5 @@ def test_run_tree_passes_absolute_paths(monkeypatch, tmp_path):
     tree, out, data = (Path(a) for a in seen["args"][3:6])
     assert tree.is_absolute() and out.is_absolute() and data.is_absolute()
     assert tree == tmp_path / "rel" / "tree" and Path(seen["cwd"]) == out
+    # pipe của runner phải UTF-8 (Windows, Python 3.14: cp1252 -> UnicodeEncodeError khi in tiếng Việt)
+    assert seen["env"]["PYTHONIOENCODING"] == "utf-8" and seen["env"]["PYTHONUTF8"] == "1"

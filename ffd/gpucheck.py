@@ -415,7 +415,9 @@ def _run_tree(tree: Path, out: Path, data_root: Path, mode: str):
     # Đường dẫn tuyệt đối: runner chạy với cwd=out, nên đường dẫn tương đối (ckpt_root tương đối trong config) sẽ trỏ
     # sai và `import ffd` rơi về bản đã cài của cây hiện tại.
     tree, out, data_root = Path(tree).resolve(), Path(out).resolve(), Path(data_root).resolve()
-    env = {**os.environ, "PYTHONPATH": ""}  # cây code chỉ đến từ sys.path.insert trong runner
+    # PYTHONPATH rỗng: cây code chỉ đến từ sys.path.insert trong runner. UTF-8: stdout/stderr của runner là pipe; trên
+    # Windows Python < 3.15 mặc định mã hóa pipe theo cp1252 nên print tiếng Việt gây UnicodeEncodeError.
+    env = {**os.environ, "PYTHONPATH": "", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     out.mkdir(parents=True, exist_ok=True)
     r = subprocess.run([sys.executable, "-c", _RUNNER, str(tree), str(out), str(data_root), mode],
                        cwd=out, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
