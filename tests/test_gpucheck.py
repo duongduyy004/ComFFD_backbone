@@ -29,3 +29,23 @@ def test_gpucheck_detects_regression(tiny_gc, monkeypatch):
     monkeypatch.setattr(G, "mask_loss", lambda l, g, w, lam: orig(l, g, w, lam) * 1.01)
     _, failed = G.gpucheck(tiny_gc, steps=3, device="cpu", e2e=False)
     assert failed
+
+
+def test_run_tree_passes_absolute_paths(monkeypatch, tmp_path):
+    """ckpt_root tương đối (như config thật): runner chạy với cwd=out, nên mọi đường dẫn truyền cho nó phải tuyệt đối,
+    nếu không `import ffd` trong runner rơi về bản đã cài của cây hiện tại (lỗi gặp trên máy GPU 09/12/2026)."""
+    import subprocess
+    from pathlib import Path
+
+    seen = {}
+
+    def fake_run(args, cwd, **kw):
+        seen["args"], seen["cwd"] = args, cwd
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(G.subprocess, "run", fake_run)
+    G._run_tree(Path("rel/tree"), Path("rel/out"), Path("rel/data"), "e2e")
+    tree, out, data = (Path(a) for a in seen["args"][3:6])
+    assert tree.is_absolute() and out.is_absolute() and data.is_absolute()
+    assert tree == tmp_path / "rel" / "tree" and Path(seen["cwd"]) == out
