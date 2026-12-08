@@ -128,6 +128,16 @@ PowerShell, thư mục `detector/`, đã activate `.venv`.
    ```
    **Bắt buộc trước main:** chép `model_commit` in ra vào `model_revision` của config của backbone để ghim phiên bản
    model (`model_revision` vào `config_hash`; ghim sau khi main đã chạy sẽ làm run cũ báo lỗi config khác).
+1b. **gpucheck** (GPU, sau smoke, trước main; chạy lại sau mỗi lần đổi torch/transformers/peft hoặc code tốc độ): so
+   code hiện tại với hành vi trước 08/12/2026 (commit `4f10793`). Phần A dùng backbone thật với ảnh ngẫu nhiên:
+   cast bf16, forward_stress, mask_loss, quỹ đạo 20 bước, logit eval. Phần B chạy train + eval end-to-end trên CUDA với
+   CLIP tí hon và data tổng hợp, cộng phép thử NaN. Tiêu chí PASS: sai khác ≤ max(3 × nền nhiễu GPU, atol). Có FAIL thì
+   mã thoát 1; xem `<ckpt_root>/gpucheck/gpucheck.{json,txt}`. Chạy với config của từng arm có stress/mask. Thêm
+   `--compile` nếu định bật `compile: true`.
+   ```powershell
+   python -m ffd.cli gpucheck --config $cfg [--compile]
+   if ($LASTEXITCODE -ne 0) { throw "gpucheck FAIL: không chạy thật" }
+   ```
 2. **main**: kiểm dữ liệu, train + eval R0 → R1, rồi so sánh và áp tiêu chí.
    ```powershell
    python -m ffd.cli main --config $cfg [--B 4000]

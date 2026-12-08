@@ -31,8 +31,8 @@ def to_size(img: np.ndarray, size: int = SIZE) -> np.ndarray:
 def _to_tensor(img_bgr: np.ndarray) -> torch.Tensor:
     if img_bgr.shape != (SIZE, SIZE, 3):
         raise ValueError(f"Ảnh phải {SIZE}x{SIZE}x3 sau to_size, nhận {img_bgr.shape}")
-    x = torch.from_numpy(np.ascontiguousarray(img_bgr[:, :, ::-1])).permute(2, 0, 1).float() / 255.0
-    return x
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    return torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0)
 
 
 def strong_aug(img_bgr: np.ndarray, rng: np.random.Generator, p: float = 0.5) -> np.ndarray:

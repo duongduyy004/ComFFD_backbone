@@ -1,4 +1,4 @@
-"""CLI: python -m ffd.cli {main,train,eval,calib,smoke,diagnose,lora-scale}.
+"""CLI: python -m ffd.cli {main,train,eval,calib,smoke,bench,gpucheck,diagnose,lora-scale}.
 
 Thứ tự dùng: smoke -> main (2 arm raw, raw_rep; lr, p_jpeg lấy từ config).
 Import nặng (torch, model) để trễ trong từng lệnh, nên lỗi tham số thất bại nhanh.
@@ -156,6 +156,32 @@ def _cmd_smoke(a):
     print(f"model_commit (ghim vào config là model_revision): {json.loads(p.read_text(encoding='utf-8'))['model_commit']}")
 
 
+def _cmd_bench(a):
+    from .bench import bench
+
+    cfg = _load_cfg(a.config, a.set)
+    try:
+        p = bench(cfg, steps=a.steps, warmup=a.warmup, variants=tuple(a.variants.split(",")), profile=a.profile)
+    except ValueError as e:
+        raise SystemExit(f"Lỗi bench: {e}") from e
+    print(p)
+    print(p.read_text(encoding="utf-8"))
+
+
+def _cmd_gpucheck(a):
+    from .gpucheck import gpucheck
+
+    cfg = _load_cfg(a.config, a.set)
+    try:
+        p, failed = gpucheck(cfg, steps=a.steps, with_compile=a.compile, ref=a.ref, real=not a.no_real,
+                             e2e=not a.no_e2e)
+    except (ValueError, RuntimeError) as e:
+        raise SystemExit(f"Lỗi gpucheck: {e}") from e
+    print(p)
+    if failed:
+        raise SystemExit("gpucheck: có FAIL, KHÔNG chạy thật trước khi xem gpucheck.json")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ffd.cli")
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -178,6 +204,19 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--no-eval", action="store_true", help="chỉ train, bỏ qua bước tự động eval sau khi train xong")
     s = with_config("smoke", _cmd_smoke, "vài bước train backbone thật trên GPU: giây/bước, VRAM đỉnh, ảnh mẫu")
     s.add_argument("--steps", type=int, default=50)
+    b = with_config("bench", _cmd_bench, "đo giây/bước train (eager vs torch.compile) và ảnh/giây val trên GPU, "
+                    "ảnh ngẫu nhiên -> <ckpt_root>/bench/bench.json")
+    b.add_argument("--steps", type=int, default=30)
+    b.add_argument("--warmup", type=int, default=5, help="số bước bỏ khỏi thời gian (compile biên dịch ở đây)")
+    b.add_argument("--variants", default="eager,compile", help="eager,compile (cách nhau bởi dấu phẩy)")
+    b.add_argument("--profile", action="store_true", help="ghi bảng kernel tốn thời gian nhất (torch.profiler)")
+    g = with_config("gpucheck", _cmd_gpucheck, "trước khi chạy thật: so code mới với hành vi trước 08/12/2026 trên "
+                    "GPU (backbone thật + e2e CLIP tí hon) -> <ckpt_root>/gpucheck/gpucheck.json")
+    g.add_argument("--steps", type=int, default=20, help="số bước tối ưu ở phép so quỹ đạo (phần A)")
+    g.add_argument("--compile", action="store_true", help="thêm biến thể torch.compile (cần triton)")
+    g.add_argument("--ref", default="4f10793", help="commit code tham chiếu cho phần e2e (git archive)")
+    g.add_argument("--no-real", action="store_true", help="bỏ phần A (backbone thật)")
+    g.add_argument("--no-e2e", action="store_true", help="bỏ phần B (e2e CLIP tí hon so với --ref)")
 
     e = sp.add_parser("eval", parents=[common], help="chấm best.pt của một run -> result.json")
     e.add_argument("--run", required=True)

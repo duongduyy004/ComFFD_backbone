@@ -23,8 +23,9 @@ FILTER_ARMS = ("raw_rep_filt",)  # lọc rep trước khi train
 _PATH_FIELDS = ("data_root", "ckpt_root")
 _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # Không băm đường dẫn/worker/tên run (không ảnh hưởng kết quả). grad_checkpointing: không đổi phép toán,
-# chỉ đổi bộ nhớ/tốc độ (16/11).
-_HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "run_name")
+# chỉ đổi bộ nhớ/tốc độ (16/11). compile, eval_batch_size (08/12/2026): khóa tốc độ; cùng phép toán nhưng thứ tự làm
+# tròn bf16 có thể khác ở mức sai số số học (không bằng từng bit), ghi vào run_info.
+_HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "run_name", "compile", "eval_batch_size")
 # Khóa thêm ngày 03/12/2026 (chống overfit FF++). Bằng giá trị mặc định thì không vào hash, để config_hash của mọi run
 # train trước đó (không có các khóa này) giữ nguyên.
 # Khóa arm 1-4 (06/12/2026, CompFFD/ablation_arms_design.md) cũng theo quy tắc này.
@@ -83,6 +84,10 @@ class TrainConfig:
     p_stress: float = 0.0
     stress_k: float = 0.35
     num_workers: int = 8  # ViT-B nhanh hơn ViT-L ~3 lần mỗi bước -> đọc ảnh dễ thành nút cổ chai
+    # Tốc độ (08/12/2026, ngoài hash): torch.compile trunk (inductor, cần triton) và batch size khi chấm val mỗi epoch
+    # (None -> batch_size như cũ). Đo trước bằng `python -m ffd.cli bench`.
+    compile: bool = False
+    eval_batch_size: int | None = None
 
 
 def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
@@ -122,7 +127,7 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
         raise ValueError(f"sampler phải thuộc {SAMPLERS}, nhận {cfg.sampler!r}")
     if cfg.aug_manifest not in AUG_MANIFESTS:
         raise ValueError(f"aug_manifest phải thuộc {AUG_MANIFESTS}, nhận {cfg.aug_manifest!r}")
-    for k in ("strong_aug", "mask_loss"):
+    for k in ("strong_aug", "mask_loss", "compile"):
         if type(getattr(cfg, k)) is not bool:
             raise ValueError(f"{k} phải là true/false, nhận {getattr(cfg, k)!r}")
     for k in ("rep_label", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
@@ -139,6 +144,8 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
         raise ValueError(f"lambda_seg phải >= 0, nhận {cfg.lambda_seg}")
     if cfg.lr_ln <= 0:
         raise ValueError(f"lr_ln phải > 0, nhận {cfg.lr_ln}")
+    if cfg.eval_batch_size is not None and (type(cfg.eval_batch_size) is not int or cfg.eval_batch_size < 1):
+        raise ValueError(f"eval_batch_size phải là số nguyên >= 1 hoặc null, nhận {cfg.eval_batch_size!r}")
     if cfg.max_epochs < 1:
         raise ValueError(f"max_epochs phải >= 1, nhận {cfg.max_epochs}")
     return cfg

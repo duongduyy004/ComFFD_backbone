@@ -23,12 +23,13 @@ import pandas as pd
 import torch
 
 from . import metrics, tables
+from .backbone import cast_frozen_bf16
 from .config import TrainConfig, config_hash, run_name_of
 from .data import ffpp as D
 from .guards import allow_read
 from .io_utils import write_json_atomic, write_parquet_atomic
 from .model import Detector
-from .train import score_frames
+from .train import enable_cuda_fast_paths, score_frames
 
 DATASETS = ("val", "ffpp_test", "celebdf")
 _GUARD = {"val": "ffpp_val", "ffpp_test": "ffpp_test", "celebdf": "celebdf"}
@@ -63,7 +64,7 @@ def _frames_of(cfg: TrainConfig, ds: str) -> tuple[pd.DataFrame, int]:
 
 
 def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, device=None,
-                 batch_size: int = 32) -> Path:
+                 batch_size: int | None = None) -> Path:
     """Chấm best.pt của `run` trên `datasets`; ghi scores_*.parquet + result.json, trả đường dẫn result.json."""
     run = Path(run)
     datasets = tuple(datasets)
@@ -93,6 +94,8 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
         raise ValueError("celebdf/manifest.parquet khác lúc train; không chấm điểm")
 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    enable_cuda_fast_paths(device)
+    bs = int(batch_size) if batch_size is not None else (cfg.eval_batch_size or 32)  # mặc định 32 như trước 08/12/2026
     # Seed như train() trước khi dựng model: với vision_config ngẫu nhiên (test) phần đóng băng phải tái tạo y hệt.
     torch.manual_seed(cfg.seed)
     model = Detector(cfg, vision_config=vision_config).to(device)
@@ -101,6 +104,10 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
     ck = torch.load(run / "best.pt", map_location="cpu", weights_only=False)
     model.load_trainable(ck["trainable"])
     model.eval()
+    # Không merge_adapter: gộp LoRA rồi ép bf16 làm tròn khác nhánh tách rời lúc train -> val ở đây lệch val chọn best
+    # epoch. Chỉ ép bf16 phần đóng băng như train() (LoRA/LN/head giữ fp32), cùng phép toán dưới autocast.
+    if device.type == "cuda":
+        cast_frozen_bf16(model)
 
     done = json.loads((run / "done.flag").read_text(encoding="utf-8"))
     if done.get("best_epoch") is None:
@@ -133,7 +140,7 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
             res["config"]["manifest_sha256"]["celebdf"] = now["manifest_sha256"]["celebdf"]
         df, dropped = _frames_of(cfg, ds)
         df = df.copy()
-        df["logit"] = score_frames(model, df, batch_size, device, cfg.num_workers, f"eval {ds}").astype("float64")
+        df["logit"] = score_frames(model, df, bs, device, cfg.num_workers, f"eval {ds}").astype("float64")
         write_parquet_atomic(df[_SCORE_COLS].reset_index(drop=True), run / f"scores_{ds}.parquet")
         res[ds] = metrics.frame_block(df, dropped)
         if ds == "ffpp_test":

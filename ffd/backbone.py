@@ -81,6 +81,22 @@ class Normalize(nn.Module):
         return (x - self.mean) / self.std
 
 
+def cast_frozen_bf16(model: nn.Module) -> int:
+    """Chuyển trọng số Linear/Conv2d đóng băng (requires_grad=False) sang bfloat16 (dùng trên CUDA kèm autocast bf16).
+
+    Dưới torch.autocast('cuda', bfloat16), các lớp này vốn bị ép sang bf16 ở mọi bước forward/backward; ép sẵn một lần
+    bỏ hàng trăm lần copy/cast mỗi bước và tiết kiệm ~600 MB VRAM (ViT-L) mà không đổi phép toán.
+    LayerNorm, embedding và mọi tham số requires_grad=True (LoRA, head, mask_head) giữ nguyên fp32."""
+    n = 0
+    for m in model.modules():
+        if isinstance(m, (nn.Linear, nn.Conv2d)):
+            for p in m.parameters(recurse=False):
+                if not p.requires_grad and p.is_floating_point() and p.dtype == torch.float32:
+                    p.data = p.data.to(torch.bfloat16)
+                    n += 1
+    return n
+
+
 class LoraTrunk(nn.Module):
     def __init__(self, model_name, lora_r, lora_alpha, lora_dropout, lora_targets, tap_layers,
                  grad_checkpointing, vision_config=None, model_revision=None, model_class="CLIPVisionModel",
@@ -147,24 +163,62 @@ class LoraTrunk(nn.Module):
         m = self.base.get_base_model() if hasattr(self.base, "get_base_model") else self.base
         return m.encoder.layers[-1], m.post_layernorm
 
+    def _apply_stress(self, h: torch.Tensor, stress_mask: torch.Tensor, k: float, generator) -> torch.Tensor:
+        """Thay top ceil(k·N) patch của các hàng stress_mask bằng nhiễu chuẩn cùng std với hàng đó.
+        Tránh đồng bộ GPU->CPU bằng cách đếm chỉ số trên CPU khi stress_mask nằm trên CPU."""
+        if stress_mask.device.type == "cpu":
+            rows_cpu = stress_mask.nonzero().flatten()
+            n_rows = int(rows_cpu.numel())
+            if not n_rows:
+                return h
+            rows = rows_cpu.to(h.device, non_blocking=True)
+        else:
+            rows = stress_mask.nonzero().flatten()
+            n_rows = int(rows.numel())
+            if not n_rows:
+                return h
+        h = h.clone()  # tránh ghi tại chỗ lên nút trung gian autograd
+        n = h.shape[1] - 1
+        m = math.ceil(k * n)
+        with torch.no_grad():
+            cos = F.cosine_similarity(h[rows, 1:], h[rows, :1], dim=-1)  # [R, N]
+            top = cos.topk(m, dim=1).indices + 1  # chỉ số token (bỏ CLS)
+            std = h[rows, 1:].float().std(dim=(1, 2))  # độ lệch chuẩn vô hướng theo hàng
+            z = torch.randn(n_rows, m, h.shape[-1], generator=generator, device=generator.device)
+            noise = z.to(device=h.device, dtype=h.dtype) * std.to(h.dtype)[:, None, None]
+        h[rows[:, None], top] = noise
+        return h
+
     def forward_stress(self, x, stress_mask, k: float, generator):
         """Selective Patch Stress (Arm 4): ở hàng có stress_mask, thay top ceil(k·N) patch (cos với CLS cao nhất, tính
         trên đầu vào của lớp cuối) bằng nhiễu chuẩn có độ lệch chuẩn bằng std token patch của hàng đó, rồi chạy
-        lớp cuối và post_layernorm. Hàng không stress cho đúng kết quả `forward`. Trả cùng khóa như `forward`."""
+        lớp cuối và post_layernorm MỘT LẦN (không chạy trùng lớp cuối và không lưu toàn bộ hidden_states khi không cần)."""
         want = bool(self.tap_layers)
+        m = self.base.get_base_model() if hasattr(self.base, "get_base_model") else self.base
+        if hasattr(m, "embeddings") and hasattr(m, "encoder") and hasattr(m.encoder, "layers") and hasattr(m, "post_layernorm"):
+            h = m.embeddings(self.norm(x))
+            pre_ln = getattr(m, "pre_layrnorm", None)
+            if pre_ln is not None:
+                h = pre_ln(h)
+            tap_set = set(self.tap_layers) if want else ()
+            patch = {}
+            layers = m.encoder.layers
+            for idx, layer in enumerate(layers[:-1], 1):
+                h = layer(h, None)
+                if isinstance(h, tuple):
+                    h = h[0]
+                if want and idx in tap_set:
+                    patch[idx] = h[:, 1:]
+            h = self._apply_stress(h, stress_mask, k, generator)
+            out = layers[-1](h, None)
+            out = out[0] if isinstance(out, tuple) else out
+            if want and self.num_layers in tap_set:
+                patch[self.num_layers] = out[:, 1:]
+            return {"cls": m.post_layernorm(out[:, 0]), "patch": patch, "patch_last": out[:, 1:]}
+
+        # Fallback cho họ backbone không theo cấu trúc CLIPVisionModel
         o = self.base(pixel_values=self.norm(x), output_hidden_states=True)
-        h = o.hidden_states[-2].clone()  # đầu vào lớp cuối; clone vì ghi tại chỗ lên nút trung gian autograd sẽ hỏng backward
-        rows = stress_mask.to(h.device).nonzero().flatten()
-        if len(rows):
-            n = h.shape[1] - 1
-            m = math.ceil(k * n)
-            with torch.no_grad():
-                cos = F.cosine_similarity(h[rows, 1:], h[rows, :1], dim=-1)  # [R, N]
-                top = cos.topk(m, dim=1).indices + 1  # chỉ số token (bỏ CLS)
-                std = h[rows, 1:].float().std(dim=(1, 2))  # độ lệch chuẩn vô hướng theo hàng
-                z = torch.randn(len(rows), m, h.shape[-1], generator=generator, device=generator.device)
-                noise = (z.to(device=h.device, dtype=h.dtype) * std.to(h.dtype)[:, None, None])
-            h[rows[:, None], top] = noise
+        h = self._apply_stress(o.hidden_states[-2], stress_mask, k, generator)
         last, post = self._last_layer_and_post()
         out = last(h, None)
         out = out[0] if isinstance(out, tuple) else out

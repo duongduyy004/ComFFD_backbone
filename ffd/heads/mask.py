@@ -24,14 +24,18 @@ class MaskHead(nn.Module):
 
 
 def mask_loss(logit: torch.Tensor, gt: torch.Tensor, w: torch.Tensor, lam: float, eps: float = 1.0) -> torch.Tensor:
-    """lam * (BCEWithLogits + Dice) trên các mẫu có w > 0. BCE trung bình trên mẫu được chọn; Dice tính MỘT lần cho
-    cả batch (micro): 1 - (2 Σ p·g + eps) / (Σ p + Σ g + eps) cộng trên mọi mẫu w > 0, vì Dice theo từng mẫu suy biến
+    """lam * (BCEWithLogits + Dice) trên các mẫu có w > 0 (không rẽ nhánh đồng bộ GPU->CPU).
+    BCE trung bình trên mẫu được chọn; Dice tính MỘT lần cho cả batch (micro):
+    1 - (2 Σ p·g + eps) / (Σ p + Σ g + eps) cộng trên mọi mẫu w > 0, vì Dice theo từng mẫu suy biến
     với ảnh real (g = 0). Không mẫu nào w > 0 -> 0 (vẫn nối với đồ thị để backward không lỗi)."""
-    sel = w > 0
-    if not bool(sel.any()):
-        return logit.float().sum() * 0.0
-    z, g = logit[sel].float(), gt[sel].float()
-    p = torch.sigmoid(z)
-    bce = F.binary_cross_entropy_with_logits(z, g)
-    dice = 1.0 - (2.0 * (p * g).sum() + eps) / (p.sum() + g.sum() + eps)
+    m = (w > 0)[:, None, None]
+    mf = m.to(torch.float32)
+    z = torch.where(m, logit.float(), 0.0)
+    g = torch.where(m, gt.float(), 0.0)
+    n_pos = mf.sum()
+    has_pos = (n_pos > 0).to(torch.float32)
+    n_elem = (n_pos * (logit.shape[1] * logit.shape[2])).clamp_min(1.0)
+    bce = (F.binary_cross_entropy_with_logits(z, g, reduction="none") * mf).sum() / n_elem
+    p = torch.sigmoid(z) * mf
+    dice = (1.0 - (2.0 * (p * g).sum() + eps) / (p.sum() + g.sum() + eps)) * has_pos
     return lam * (bce + dice)

@@ -86,6 +86,8 @@ class TrainList(Dataset):
         # N của Arm 0 (raw + rep đã lọc), dùng chia số batch/epoch: blend có thể bỏ vài dòng diện tích nhỏ
         self.n_arm0 = len(self.items) + (0 if n_rep_before_blend_drop is None else n_rep_before_blend_drop - n_rep_used)
         self._paths = list(self.items.path)
+        self._labels = self.items.label.to_numpy(float)
+        self._sources = self.items.source.astype(str).tolist()
 
     @staticmethod
     def _blend_report(data_root, n_rows: int) -> dict:
@@ -127,19 +129,19 @@ class TrainList(Dataset):
         rng = np.random.default_rng(io_utils.item_seed(*parts))
         x, jpg, flipped = train_transform(io_utils.read_image(self._paths[i]), rng, self.p_jpeg, self.jpeg_q,
                                     strong=self.strong_aug)
-        row = self.items.iloc[i]
-        out = {"image": x, "label": float(row.label), "source": str(row.source), "jpeg": jpg,
+        lab, src = float(self._labels[i]), self._sources[i]
+        out = {"image": x, "label": lab, "source": src, "jpeg": jpg,
                "target": float(self._target[i]), "weight": float(self._weight[i])}
         if self.with_mask:
-            out["mask"], out["mask_w"] = self._mask(i, row, flipped)
+            out["mask"], out["mask_w"] = self._mask(i, lab, src, flipped)
         return out
 
-    def _mask(self, i: int, row, flipped: bool):
+    def _mask(self, i: int, label: float, source: str, flipped: bool):
         """(mask [g, g] float32, mask_w): real -> (zeros, 1); rep -> (AvgPool của mask mềm resize 224, lật như ảnh, 1);
         fake FF++ -> (zeros, 0: không có mask, bị loại khỏi loss mask)."""
         g = self.mask_grid
-        if row.source != "rep":
-            return torch.zeros(g, g), (1.0 if int(row.label) == 0 else 0.0)
+        if source != "rep":
+            return torch.zeros(g, g), (1.0 if int(label) == 0 else 0.0)
         m = to_size(io_utils.read_image(self._mask_paths[i])[:, :, 0]).astype(np.float32) / 255.0
         if flipped:
             m = m[:, ::-1]

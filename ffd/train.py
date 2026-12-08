@@ -17,11 +17,14 @@ Quy ước:
 - Resume chỉ ở biên epoch, từ last.pt; best.pt và train_log.csv được đưa về khớp last.pt (bỏ phần ghi sau nó).
   train_log.csv cũ (11 cột, trước 16/11) được ghi lại với header LOG_COLS mới, ô thiếu để trống.
 - Cột `seconds` = thời gian thực của epoch (train + val); `data_seconds` = thời gian vòng train chờ batch từ
-  DataLoader (lớn -> nút cổ chai ở đọc/giải mã ảnh); `val_seconds` = thời gian chấm val. Mỗi bước có
-  `float(loss)` nên GPU đã đồng bộ, thời gian còn lại của vòng train là tính toán. `frac_real` = tỉ lệ ảnh nhãn 0 trong epoch;
+  DataLoader (lớn -> nút cổ chai ở đọc/giải mã ảnh); `val_seconds` = thời gian chấm val. Trên CUDA chỉ
+  đồng bộ (kiểm NaN, tqdm) mỗi SYNC_EVERY bước nên `data_seconds` có thể chồng lên thời gian GPU đang tính. `frac_real` = tỉ lệ ảnh nhãn 0 trong epoch;
   `frac_rep` = tỉ lệ ảnh nguồn rep; `frac_jpeg` = tỉ lệ ảnh đã nén JPEG. Cột `frac_seam` đã bỏ (02/12/2026);
   train_log cũ có cột này vẫn resume được (cột thừa bị bỏ khi ghi lại).
 - Cần CUDA: không có CUDA và `allow_cpu=False` -> RuntimeError. bf16 autocast trên CUDA.
+- Tốc độ (08/12/2026, khóa ngoài config_hash, ghi vào run_info): `compile` -> `compile_trunk` (torch.compile tại chỗ,
+  checkpoint không đổi); `eval_batch_size` -> batch khi chấm val mỗi epoch (None = batch_size). Biến môi trường
+  `FFD_COMPILE_BACKEND` (mặc định inductor) chỉ để test CPU dùng aot_eager.
 - run_info của arm raw_rep có `aug_stats` (số rep dùng để train).
 Trạng thái: chưa chạy thử trên GPU (chỉ test CPU với CLIP tí hon ngẫu nhiên).
 """
@@ -43,12 +46,14 @@ import pandas as pd
 import torch
 
 from . import metrics, progress
+from .backbone import cast_frozen_bf16
 from .config import AUG_ARMS, TrainConfig, run_name_of
 from .data.augfilter import arm_constants, check_arm_constants
 from .data.ffpp import frames
 from .data.trainset import TrainList
 from .data.transforms import eval_transform
 from .guards import allow_read
+from .heads.binary import _ORIG_BINARY_LOSS
 from .io_utils import read_image, write_json_atomic
 from .heads.mask import mask_loss
 from .model import Detector
@@ -59,8 +64,21 @@ LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "val_acc", "val_precision", "val_recall", "val_f1",
             "frac_real", "frac_rep", "frac_jpeg", "seconds", "data_seconds", "val_seconds"]
 TOL = 1e-4
+SYNC_EVERY = 25    # trên CUDA chỉ đồng bộ kiểm NaN / cập nhật tqdm mỗi N bước thay vì chặn GPU mọi bước
 BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32 (Arm 1+)
 BALANCED_RAW_QUOTA = {"real": 0.5, "fake": 0.5}  # 16/16 ở batch 32 (arm="raw", sampler="balanced")
+
+
+def enable_cuda_fast_paths(device) -> None:
+    """Bật cuDNN benchmark (ảnh cố định 224x224) trên CUDA. KHÔNG bật TF32 cho matmul: trunk đã chạy bf16 dưới
+    autocast, TF32 chỉ tác động lên head/mask head vốn cố ý tính fp32 -> đổi logit so với run cũ (08/12/2026)."""
+    if torch.device(device).type == "cuda":
+        torch.backends.cudnn.benchmark = True
+
+
+def effective_eval_bs(cfg: TrainConfig, device=None) -> int:
+    """Batch chấm val mỗi epoch: eval_batch_size nếu đặt, không thì batch_size (như trước 08/12/2026)."""
+    return int(cfg.eval_batch_size) if cfg.eval_batch_size is not None else cfg.batch_size
 
 
 def is_better(new, best, tol: float = TOL, metric: str = "auc") -> bool:
@@ -196,6 +214,20 @@ def _seed_worker(worker_id: int, seed: int) -> None:
     torch.manual_seed(s)
 
 
+def compile_trunk(model, device, backend: str = "inductor") -> None:
+    """torch.compile tại chỗ (nn.Module.compile) cho vision model của trunk: state_dict, tên tham số, checkpoint giữ
+    nguyên. dynamic=False: batch cuối nhỏ hơn và chế độ train/eval mỗi thứ biên dịch một lần (vài phút lần đầu).
+    Kết quả không bằng từng bit so với eager (fusion đổi thứ tự làm tròn bf16). inductor trên CUDA cần triton
+    (Windows: gói triton-windows, chưa kiểm chứng với torch 2.14); thiếu -> RuntimeError trước khi train."""
+    if backend == "inductor" and torch.device(device).type == "cuda":
+        try:
+            import triton  # noqa: F401
+        except ImportError as e:
+            raise RuntimeError("compile: true cần triton cho inductor trên CUDA (Windows: pip install triton-windows, "
+                               "chọn bản khớp torch); hoặc đặt compile: false") from e
+    model.trunk.base.compile(backend=backend, dynamic=False)
+
+
 def _autocast(device):
     if torch.device(device).type == "cuda":
         return torch.autocast("cuda", dtype=torch.bfloat16)
@@ -220,7 +252,7 @@ def eval_loader(df: pd.DataFrame, bs: int, device, num_workers: int = 0, persist
                                        **loader_kwargs(num_workers, device, persistent=persistent))
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def score_frames(model, df: pd.DataFrame, bs: int, device, num_workers: int = 0, desc: str = "eval",
                  loader=None) -> np.ndarray:
     """Logit float32 cho từng dòng df (cột path), cùng thứ tự df. Model ở eval trong lúc chấm, trả lại chế độ cũ.
@@ -232,10 +264,10 @@ def score_frames(model, df: pd.DataFrame, bs: int, device, num_workers: int = 0,
     try:
         for x in progress.bar(loader, desc=desc, unit="batch", leave=False):
             with _autocast(device):
-                out.append(model(x.to(device, non_blocking=True))["logit"].float().cpu())
+                out.append(model(x.to(device, non_blocking=True))["logit"].detach().float())
     finally:
         model.train(was)
-    return torch.cat(out).numpy() if out else np.zeros(0, np.float32)
+    return torch.cat(out).cpu().numpy() if out else np.zeros(0, np.float32)
 
 
 # ---------------------------------------------------------------- val
@@ -249,7 +281,8 @@ def _validate(model, val_df: pd.DataFrame, cfg: TrainConfig, device, loader=None
     y = val_df.label.to_numpy(int)
     if len(np.unique(y)) < 2:
         raise ValueError("Val chỉ có một lớp: không tính được AUC")
-    lg = score_frames(model, val_df, cfg.batch_size, device, cfg.num_workers, "val", loader=loader)
+    lg = score_frames(model, val_df, effective_eval_bs(cfg, device), device, cfg.num_workers, "val",
+                      loader=loader)
     if not np.isfinite(lg).all():
         raise ValueError("Val có logit không hữu hạn")
     m = {"auc_frame": float(auc(y, lg)), "bce": _bce(lg, y), **metrics.threshold_metrics(y, lg)}
@@ -347,6 +380,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     if not has_cuda and not allow_cpu:
         raise RuntimeError("Không có CUDA: train cần GPU (allow_cpu=True chỉ dành cho test).")
     device = torch.device(device or ("cuda" if has_cuda else "cpu"))
+    enable_cuda_fast_paths(device)
 
     d = prepare_run_dir(cfg, resume=resume, force=force)
     if resume and not (d / "last.pt").exists():
@@ -356,6 +390,10 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     np.random.seed(cfg.seed)
     random.seed(cfg.seed)
     model = Detector(cfg, vision_config=vision_config).to(device)
+    if device.type == "cuda":
+        cast_frozen_bf16(model)
+    if cfg.compile:
+        compile_trunk(model, device, backend=os.environ.get("FFD_COMPILE_BACKEND", "inductor"))
     commit = model.trunk.commit
     if resume:
         p = d / "run_info.json"
@@ -367,9 +405,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q, cfg.rep_label, cfg.strong_aug,
                    cfg.aug_manifest, with_mask=cfg.mask_loss,
                    mask_grid=model.trunk.grid)  # tự gọi allow_read train/aug
+    val_bs = effective_eval_bs(cfg, device)
     if not resume:  # ghi sau khi dựng model (commit HF đã resolve) và TrainList (aug_stats)
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
-                 "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
+                 "n_trainable": int(sum(p.numel() for p in model.parameters() if p.requires_grad)),
+                 "compile": cfg.compile, "eval_batch_size": val_bs}
         if cfg.arm in AUG_ARMS:
             extra["aug_stats"] = ds.aug_stats
             if arm_constants(cfg.arm):
@@ -396,7 +436,7 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
 
     params = [p for p in model.parameters() if p.requires_grad]
     groups = build_param_groups(model, cfg)
-    opt = torch.optim.AdamW(groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    opt = torch.optim.AdamW(groups, lr=cfg.lr, weight_decay=cfg.weight_decay, fused=(device.type == "cuda"))
     from transformers import get_cosine_schedule_with_warmup
     sched = get_cosine_schedule_with_warmup(opt, int(cfg.warmup_frac * total), total)
 
@@ -416,8 +456,10 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     name = run_name_of(cfg)
     loader = torch.utils.data.DataLoader(ds, batch_sampler=sampler,
                                          **loader_kwargs(cfg.num_workers, device, cfg.seed, persistent=True))
-    val_loader = eval_loader(val_df, cfg.batch_size, device, cfg.num_workers, persistent=True)
+    val_loader = eval_loader(val_df, val_bs, device, cfg.num_workers, persistent=True)
     metric = cfg.select_metric
+    use_fast_head_loss = type(model.head).loss is _ORIG_BINARY_LOSS
+    is_cuda = device.type == "cuda"
     model.train()
     while epoch < cfg.max_epochs and bad < cfg.patience:
         epoch += 1
@@ -425,10 +467,12 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         ds.set_epoch(epoch)
         sampler.set_epoch(epoch)
         batches = sampler.batches
+        n_batches = len(batches)
         drawn = np.fromiter((i for b in batches for i in b), dtype=np.int64)  # ảnh thực sự được bốc trong epoch
         n_seen = len(drawn)
-        loss_sum, n_jpeg, data_s = 0.0, 0, 0.0
-        pb = progress.bar(loader, total=len(batches), desc=f"train {name} e{epoch}/{cfg.max_epochs}", unit="batch")
+        loss_sum_t = torch.zeros((), device=device, dtype=torch.float64)
+        n_jpeg, data_s, last_check_bi = 0, 0.0, -1
+        pb = progress.bar(loader, total=n_batches, desc=f"train {name} e{epoch}/{cfg.max_epochs}", unit="batch")
         t_ready = time.perf_counter()
         for bi, batch in enumerate(pb):
             data_s += time.perf_counter() - t_ready
@@ -442,14 +486,15 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
                 stress = draw_stress_mask(batch["label"], cfg.p_stress, torch.Generator().manual_seed(sseed))
                 model.seed_stress(sseed + 1)
             with _autocast(device):
-                pred = model(x) if stress is None else model(x, stress.to(device))
-                loss, _ = model.head.loss(pred, tg)
+                pred = model(x) if stress is None else model(x, stress)  # giữ stress trên CPU để không sync GPU->CPU
+                loss = model.head.compute_loss(pred, tg) if use_fast_head_loss else model.head.loss(pred, tg)[0]
             if cfg.mask_loss:  # Arm 3: loss phụ trên patch token; mask_w = 0 cho FF++ fake (không có mask)
-                mw = batch["mask_w"].to(device)
+                mw = batch["mask_w"].to(device, non_blocking=True)
                 if stress is not None:  # patch_last của hàng bị stress chứa nhiễu đúng ở vùng mask GT: bỏ khỏi loss mask
-                    mw = mw * (~stress).to(device, mw.dtype)
-                loss = loss + mask_loss(pred["mask_logit"], batch["mask"].to(device), mw, cfg.lambda_seg)
-            if not torch.isfinite(loss):
+                    mw = mw * (~stress).to(device=device, dtype=mw.dtype, non_blocking=True)
+                loss = loss + mask_loss(pred["mask_logit"], batch["mask"].to(device, non_blocking=True), mw, cfg.lambda_seg)
+            check_now = (not is_cuda) or bi == 0 or (bi + 1) % SYNC_EVERY == 0 or bi == n_batches - 1
+            if check_now and not torch.isfinite(loss):
                 err = {"epoch": epoch, "step": step + 1, "loss": float(loss.detach()),
                        "video_ids": sorted(set(vids[batches[bi]].tolist()))}
                 write_json_atomic(err, d / "error.json")
@@ -462,11 +507,24 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
             sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
-            loss_sum += float(loss.detach()) * len(x)
-            n_jpeg += int(batch["jpeg"].sum())
-            pb.set_postfix(loss=f"{float(loss.detach()):.4f}")
+            loss_detached = loss.detach()
+            loss_sum_t += loss_detached.to(torch.float64) * len(x)
+            if not cfg.strong_aug:
+                n_jpeg += int(batch["jpeg"].sum())
+            if check_now:
+                if not torch.isfinite(loss_sum_t):
+                    win = [i for b in batches[last_check_bi + 1:bi + 1] for i in b]
+                    err = {"epoch": epoch, "step": step, "loss": float(loss_detached),
+                           "video_ids": sorted(set(vids[win].tolist()))}
+                    write_json_atomic(err, d / "error.json")
+                    pb.close()
+                    raise FloatingPointError(f"Loss không hữu hạn ở epoch {epoch} step {step}; "
+                                             f"video_id={err['video_ids']}")
+                last_check_bi = bi
+                pb.set_postfix(loss=f"{float(loss_detached):.4f}", refresh=False)
             t_ready = time.perf_counter()
         pb.close()
+        loss_sum = float(loss_sum_t.item())
 
         t_val = time.perf_counter()
         m = _validate(model, val_df, cfg, device, loader=val_loader)

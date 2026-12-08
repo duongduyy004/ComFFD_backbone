@@ -570,3 +570,45 @@ def test_frac_jpeg_blank_when_strong_aug(cfg_tiny, tiny):
     assert pd.read_csv(run(c, tiny) / "train_log.csv").frac_jpeg.isna().all()
     c0 = dataclasses.replace(cfg_tiny, run_name="nosa", max_epochs=1, p_jpeg=1.0)
     assert (pd.read_csv(run(c0, tiny) / "train_log.csv").frac_jpeg == 1.0).all()
+
+
+def test_compile_keys_outside_hash_and_validated(cfg_tiny, tmp_path):
+    from ffd.config import config_hash, load_train_config
+
+    assert config_hash(dataclasses.replace(cfg_tiny, compile=True, eval_batch_size=128)) == config_hash(cfg_tiny)
+    y = tmp_path / "c.yaml"
+    y.write_text(f"data_root: {tmp_path.as_posix()}\n", encoding="utf-8")
+    for bad in ({"compile": "yes"}, {"eval_batch_size": 0}, {"eval_batch_size": 1.5}):
+        with pytest.raises(ValueError):
+            load_train_config(y, bad)
+
+
+def test_compile_trunk_keeps_checkpoint_keys_and_outputs(tiny):
+    from ffd.model import Detector
+
+    cfg = TrainConfig(data_root=".", **{k: v for k, v in tiny.items() if k != "vision_config"})
+    torch.manual_seed(0)
+    m = Detector(cfg, vision_config=tiny["vision_config"])
+    x = torch.rand(2, 3, 224, 224)
+    ref, keys = m(x)["logit"].detach(), list(m.trainable_state_dict())
+    T.compile_trunk(m, "cpu", backend="aot_eager")
+    out = m(x)["logit"]
+    out.sum().backward()
+    assert torch.allclose(out.detach(), ref, atol=1e-5) and list(m.trainable_state_dict()) == keys
+
+
+def test_train_with_compile_and_eval_batch_size(cfg_tiny, tiny, monkeypatch):
+    monkeypatch.setenv("FFD_COMPILE_BACKEND", "aot_eager")
+    seen = []
+    orig = T.score_frames
+
+    def spy(model, df, bs, *a, **kw):
+        seen.append(bs)
+        return orig(model, df, bs, *a, **kw)
+
+    monkeypatch.setattr(T, "score_frames", spy)
+    d = run(dataclasses.replace(cfg_tiny, compile=True, eval_batch_size=7, max_epochs=1), tiny)
+    info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
+    assert info["compile"] is True and info["eval_batch_size"] == 7 and seen == [7]
+    ck = torch.load(d / "best.pt", map_location="cpu", weights_only=False)
+    assert not any("_orig_mod" in k for k in ck["trainable"])

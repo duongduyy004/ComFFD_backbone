@@ -396,8 +396,8 @@ def test_stress_replaces_exactly_ceil_kN_top_patches(tiny):
     with torch.no_grad():
         t(x)
         t.forward_stress(x, sm, 0.35, _gen())
-    assert len(seen) == 3 and torch.equal(seen[0], seen[1])  # forward, rồi lượt nền của forward_stress, rồi lượt đã stress
-    h0, hs = seen[0], seen[2]
+    assert len(seen) == 2  # forward (1 lượt) + forward_stress (chỉ 1 lượt, không chạy trùng lớp cuối)
+    h0, hs = seen[0], seen[1]
     n = h0.shape[1] - 1
     m = math.ceil(0.35 * n)
     assert (hs[:, 0] == h0[:, 0]).all() and torch.equal(hs[1], h0[1])  # CLS và hàng không stress giữ nguyên
@@ -437,3 +437,53 @@ def test_stress_generator_device_matches_input(tiny):
     x = torch.randn(1, 3, 224, 224)
     g = d._stress_generator(x.device)
     assert g.device == x.device and d._stress_generator(x.device) is g  # build từ x.device, dùng lại
+
+
+def test_cast_frozen_bf16_preserves_trainables_and_matches_autocast(tiny):
+    from ffd.backbone import cast_frozen_bf16
+
+    torch.manual_seed(0)
+    d_ref = Detector(cfg(peft="lora+ln", mask_loss=True), vision_config=tiny["vision_config"]).train()
+    torch.manual_seed(0)
+    d_fast = Detector(cfg(peft="lora+ln", mask_loss=True), vision_config=tiny["vision_config"]).train()
+    n_cast = cast_frozen_bf16(d_fast)
+    assert n_cast > 0
+    for n, p in d_fast.named_parameters():
+        if p.requires_grad:
+            assert p.dtype == torch.float32, n  # mọi tham số train (LoRA, LN, head, mask_head) giữ nguyên fp32
+    for m in d_fast.modules():
+        if isinstance(m, torch.nn.LayerNorm):
+            assert all(p.dtype == torch.float32 for p in m.parameters())
+    x = torch.rand(2, 3, 224, 224)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out_ref = d_ref(x)
+        out_fast = d_fast(x)
+    assert torch.allclose(out_ref["logit"], out_fast["logit"], atol=1e-4)
+    assert torch.allclose(out_ref["mask_logit"], out_fast["mask_logit"], atol=1e-4)
+    out_ref["logit"].sum().backward()
+    out_fast["logit"].sum().backward()
+    for (n, pr), (_, pf) in zip(d_ref.named_parameters(), d_fast.named_parameters()):
+        if pr.requires_grad and pr.grad is not None:
+            assert torch.allclose(pr.grad, pf.grad, atol=1e-3), n
+
+
+def test_stress_with_grad_checkpointing_runs_last_layer_once(tiny):
+    d = Detector(cfg(peft="lora+ln", grad_checkpointing=True, p_stress=0.5), vision_config=tiny["vision_config"]).train()
+    layer, _ = d.trunk._last_layer_and_post()
+    calls = []
+    layer.register_forward_pre_hook(lambda m, a: calls.append(1))
+    x = torch.randn(3, 3, 224, 224)
+    sm = torch.tensor([True, False, True])
+    d.seed_stress(5)
+    out = d(x, sm)
+    assert len(calls) == 1  # forward chỉ chạy lớp cuối đúng 1 lần
+    out["logit"].sum().backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for n, p in d.named_parameters() if "lora_" in n)
+
+
+def test_binary_compute_loss_matches_loss():
+    h = build_head("binary", 8)
+    pred = {"logit": torch.tensor([0.3, -1.2, 2.0])}
+    for tg in ({"L0": torch.tensor([0.0, 1.0, 1.0])},
+               {"L0": torch.tensor([0.0, 0.9, 1.0]), "W": torch.tensor([1.0, 0.5, 2.0])}):
+        assert torch.equal(h.compute_loss(pred, tg), h.loss(pred, tg)[0])
