@@ -125,7 +125,7 @@ def _arm_cfgs():
 
 
 def test_all_arm_yamls_load_and_chain():
-    from ffd.config import config_hash
+    from ffd.config import config_hash, load_train_config
 
     _, cfgs, dc = _arm_cfgs()
     for prev, cur, name in zip(cfgs, cfgs[1:], ARM_YAMLS):
@@ -135,8 +135,17 @@ def test_all_arm_yamls_load_and_chain():
         assert required <= diff <= allowed, (name, sorted(diff))
         assert cur.run_name == name and cur.arm == "raw_rep_filt"
     assert len({config_hash(c) for c in cfgs}) == len(cfgs)  # Arm 0-4 có hash khác nhau
-    root = _arm_cfgs()[0]  # config.yaml + đối chứng raw, raw_rep + Arm 1-4
-    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", *ARM_YAMLS}
+    root = _arm_cfgs()[0]  # config.yaml + đối chứng raw, raw_rep + Arm 1-4 + nhánh thử nghiệm (Arm 1 + Mask, bỏ Arm 2)
+    extra_yamls = {"raw_rep_filt_mask_noblend"}
+    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", *ARM_YAMLS, *extra_yamls}
+    # Arm 1 + Mask Loss (bỏ qua Arm 2 / rep_blend): chỉ khác raw_rep_filt ở mask_loss (và run_name), giữ manifest_aug
+    arm1 = cfgs[1]
+    arm1_mask = load_train_config(root / "raw_rep_filt_mask_noblend.yaml")
+    a1, am = dc.asdict(arm1), dc.asdict(arm1_mask)
+    assert {k for k in am if a1[k] != am[k]} - {"run_name"} == {"mask_loss"}
+    assert arm1_mask.run_name == "raw_rep_filt_mask_noblend"
+    assert arm1_mask.aug_manifest == "manifest_aug" and arm1_mask.mask_loss is True and arm1_mask.lambda_seg == 0.3
+    assert config_hash(arm1_mask) not in {config_hash(c) for c in cfgs}
 
 
 def test_strong_aug_baseline_yamls_load():

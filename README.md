@@ -60,6 +60,7 @@ preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm `--set da
 | đối chứng | `raw.yaml` | `arm: raw`, `sampler: balanced` (16/16), `strong_aug: true` |
 | đối chứng | `raw_rep.yaml` | `arm: raw_rep` (mọi rep, không lọc), `sampler: balanced` (16/8/8), `rep_label: 0.9`, `strong_aug: true` |
 | 1 | `raw_rep_filt.yaml` | `sampler: balanced` (batch 16/8/8, độ dài epoch = Arm 0), `rep_label: 0.9`, `strong_aug: true` |
+| 1+Mask | `raw_rep_filt_mask_noblend.yaml` | Arm 1 + `mask_loss: true`, `lambda_seg: 0.3` (giữ `aug_manifest: manifest_aug`, bỏ qua Arm 2) |
 | 2 | `raw_rep_filt_blend.yaml` | `aug_manifest: manifest_aug_blend` (rep dựng lại bằng `preprocessing/build_rep_blend.py`) |
 | 3 | `raw_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ khi inference) |
 | 4 | `raw_rep_filt_stress.yaml` | `peft: lora+ln`, `lr_ln: 2e-5`, `p_stress: 0.5`, `stress_k: 0.35` |

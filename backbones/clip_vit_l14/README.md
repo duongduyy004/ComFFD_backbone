@@ -14,6 +14,7 @@
 | đối chứng | `raw_rep.yaml` | raw + mọi rep chưa lọc + balanced 16/8/8 + `rep_label: 0.9` + StrongAug |
 | 0 | `config.yaml` | raw + rep đã lọc, sampler `epoch`, nhãn cứng, không StrongAug |
 | 1 | `raw_rep_filt.yaml` | balanced 16/8/8 + `rep_label: 0.9` + StrongAug |
+| 1+Mask | `raw_rep_filt_mask_noblend.yaml` | Arm 1 + `mask_loss: true`, `lambda_seg: 0.3` (giữ `aug_manifest: manifest_aug`, bỏ qua Arm 2) |
 | 2 | `raw_rep_filt_blend.yaml` | + `aug_manifest: manifest_aug_blend` (cần `preprocessing/build_rep_blend.py --write` trước) |
 | 3 | `raw_rep_filt_mask.yaml` | + `mask_loss: true`, `lambda_seg: 0.3` |
 | 4 | `raw_rep_filt_stress.yaml` | + `peft: lora+ln`, `lr_ln: 2.0e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
