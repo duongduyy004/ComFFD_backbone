@@ -376,8 +376,17 @@ def test_stage1_and_pair_datasets_and_leakage_guard(data_root):
 
 
 # ------------------------------------------------------------------ 6. End-to-End Stage 1 -> Stage 2 -> Eval
-def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path):
-    from ffd import calib
+def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path, monkeypatch):
+    from ffd import calib, progress
+
+    bars = []
+    _orig_bar = progress.bar
+
+    def _rec_bar(iterable=None, **kw):
+        bars.append(kw)
+        return _orig_bar(iterable, **kw)
+
+    monkeypatch.setattr(progress, "bar", _rec_bar)
     from mllm.eval_mllm import causal_deletion_faithfulness, ece_score, evaluate_mllm_run, fpr_at_tpr
     from mllm.train_stage1 import train_stage1
     from mllm.train_stage2_grpo import train_stage2_grpo
@@ -429,6 +438,8 @@ def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path):
     )
     s2_dir = train_stage2_grpo(s2_cfg, force=True, allow_cpu=True, device="cpu", model=model)
     assert (s2_dir / "done.flag").exists() and (s2_dir / "best" / "projector.pt").exists()
+    # Vòng GRPO có thanh tiến trình theo opt step
+    assert any(b.get("unit") == "step" and b.get("total") == 1 and "s2" in b.get("desc", "") for b in bars)
 
     # Eval Direct Mode -> xuất scores_*.parquet tương thích ffd.calib + đủ 3 nhóm metric
     res_p = evaluate_mllm_run(
@@ -974,3 +985,33 @@ def test_load_trainable_rejects_mismatched_checkpoint(tiny, tmp_path):
     (ck2 / "meta.json").write_text(_json.dumps(meta2), encoding="utf-8")
     with pytest.raises(RuntimeError, match="unexpected"):
         model.load_trainable(ck2)
+
+
+def test_rationale_eval_has_progress_bar(tiny, tmp_path, monkeypatch):
+    from ffd import progress
+    from mllm.eval_mllm import evaluate_counterfactual_rationales
+
+    bars = []
+    _orig_bar = progress.bar
+
+    def _rec_bar(iterable=None, **kw):
+        bars.append(kw)
+        return _orig_bar(iterable, **kw)
+
+    monkeypatch.setattr(progress, "bar", _rec_bar)
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path)
+    ds = [{"real_image": torch.rand(3, 224, 224), "rep_image": torch.rand(3, 224, 224), "regions": "mouth",
+           "tid": f"t{i}", "frame_idx": 0, "method": "Deepfakes", "de_vis": 0.1} for i in range(3)]
+    evaluate_counterfactual_rationales(model, ds, batch_size=2, max_new_tokens=3, desc="rep_test")
+    assert any(b.get("desc") == "rep_test" and b.get("total") == 2 for b in bars)
+
+
+def test_cli_no_progress_flag(monkeypatch):
+    from ffd import progress
+    from mllm import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "_cmd_eval", lambda a: seen.setdefault("enabled", progress.ENABLED))
+    monkeypatch.setattr(progress, "ENABLED", True)
+    cli.main(["eval", "--run", "x", "--no-progress"])
+    assert seen["enabled"] is False

@@ -30,7 +30,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ffd import stats
+from ffd import progress, stats
 from ffd.data.ffpp import data_hashes, frames
 from ffd.guards import allow_read
 from ffd.io_utils import write_json_atomic
@@ -274,7 +274,9 @@ def train_stage2_grpo(
         return it
 
     model.train()
-    for step in range(1, cfg.grpo_steps + 1):
+    pb = progress.bar(range(1, cfg.grpo_steps + 1), total=cfg.grpo_steps,
+                      desc=f"s2 {cfg.grpo_mode} {cfg.run_name}", unit="step")
+    for step in pb:
         t0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
         agg = {k: 0.0 for k in ("pg_loss", "kl_loss", "direct_bce", "mean_reward", "fmt_rate",
@@ -306,7 +308,7 @@ def train_stage2_grpo(
             if val_pair_ds is not None:
                 rs, _ = evaluate_counterfactual_rationales(
                     model, val_pair_ds, batch_size=cfg.rationale_batch_size, max_pairs=64,
-                    max_new_tokens=cfg.grpo_max_new_tokens, device=dev,
+                    max_new_tokens=cfg.grpo_max_new_tokens, device=dev, desc="s2 rep_val rationale",
                 )
                 val_f1, val_ur, val_cff = rs["region_f1"], rs["ur_hr_rep"], rs["cff"]
                 if cfg.grpo_mode == "counterfactual":
@@ -328,13 +330,16 @@ def train_stage2_grpo(
             "val_region_f1": val_f1, "val_ur_hr": val_ur, "val_cff": val_cff,
             "seconds": time.perf_counter() - t0,
         })
+        pb.set_postfix(r=f"{agg['mean_reward']:.3f}", fmt=f"{agg['fmt_rate']:.2f}",
+                       kl=f"{agg['kl_loss']:.4f}", refresh=False)
         if do_eval or step == 1 or step % 25 == 0:
-            print(
+            pb.write(
                 f"[s2 {cfg.run_name}] step {step}/{cfg.grpo_steps}: r={agg['mean_reward']:.3f} "
                 f"fmt={agg['fmt_rate']:.2f} acc={agg['mean_r_acc']:.2f} part={agg['mean_r_part']:.2f} "
                 f"bce={agg['direct_bce']:.4f}" + (f" | val_auc={val_auc:.4f}" if val_auc != "" else ""),
-                file=sys.stderr, flush=True,
+                file=sys.stderr,
             )
+    pb.close()
 
     if not (run_dir / "best").exists():
         model.save_trainable(run_dir / "best")

@@ -180,6 +180,7 @@ def evaluate_counterfactual_rationales(
     max_new_tokens: int = 120,
     device=None,
     prompt: str = RATIONALE_PROMPTS[0],
+    desc: str = "rationale",
 ) -> tuple[dict[str, float], list[dict]]:
     """Chấm Nhóm C (`fmt_rate`, `region_f1`, `region_iou`, `ur_hr_rep`, `ur_hr_real`, `cff`) trên cặp `(I_real, I_rep(R))`."""
     dev = torch.device(device or next(model.parameters()).device)
@@ -193,7 +194,9 @@ def evaluate_counterfactual_rationales(
     acc_real_list, acc_rep_list = [], []
 
     try:
-        for start in range(0, n_total, int(batch_size)):
+        n_batches = (n_total + int(batch_size) - 1) // int(batch_size)
+        for start in progress.bar(range(0, n_total, int(batch_size)), total=n_batches, desc=desc,
+                                  unit="batch", leave=False):
             end = min(n_total, start + int(batch_size))
             items = [pair_ds[i] for i in range(start, end)]
             x_real = torch.stack([it["real_image"] for it in items]).to(dev)
@@ -454,7 +457,7 @@ def evaluate_mllm_run(
         )
         rat_sum, rat_recs = evaluate_counterfactual_rationales(
             model, pair_ds, batch_size=cfg.rationale_batch_size, max_pairs=max_rep_pairs,
-            max_new_tokens=cfg.grpo_max_new_tokens, device=dev,
+            max_new_tokens=cfg.grpo_max_new_tokens, device=dev, desc="rep_test rationale",
         )
         res["rep_test_rationale"] = rat_sum
         res["rep_test_note"] = REP_TEST_NOTE

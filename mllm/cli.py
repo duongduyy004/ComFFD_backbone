@@ -187,29 +187,31 @@ class _null_ctx:
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="python -m mllm.cli", description="CompFFD-Reason MLLM CLI")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--no-progress", action="store_true", help="tắt thanh tiến trình (stderr)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_sm = sub.add_parser("smoke", help="Kiểm tra tải model, VRAM đỉnh và tốc độ (5 bước Stage 1 + 1 rollout GRPO)")
+    p_sm = sub.add_parser("smoke", parents=[common], help="Kiểm tra tải model, VRAM đỉnh và tốc độ (5 bước Stage 1 + 1 rollout GRPO)")
     p_sm.add_argument("--config", required=True)
     p_sm.add_argument("--steps", type=int, default=5)
     p_sm.add_argument("--set", action="append", default=[])
     p_sm.set_defaults(fn=_cmd_smoke)
 
-    p_s1 = sub.add_parser("train-s1", help="Huấn luyện Stage 1: Specialist-Generalist Alignment")
+    p_s1 = sub.add_parser("train-s1", parents=[common], help="Huấn luyện Stage 1: Specialist-Generalist Alignment")
     p_s1.add_argument("--config", required=True)
     p_s1.add_argument("--force", action="store_true")
     p_s1.add_argument("--no-eval", action="store_true")
     p_s1.add_argument("--set", action="append", default=[])
     p_s1.set_defaults(fn=_cmd_train_s1)
 
-    p_s2 = sub.add_parser("train-s2", help="Huấn luyện Stage 2: Counterfactual / Outcome-only GRPO")
+    p_s2 = sub.add_parser("train-s2", parents=[common], help="Huấn luyện Stage 2: Counterfactual / Outcome-only GRPO")
     p_s2.add_argument("--config", required=True)
     p_s2.add_argument("--force", action="store_true")
     p_s2.add_argument("--no-eval", action="store_true")
     p_s2.add_argument("--set", action="append", default=[])
     p_s2.set_defaults(fn=_cmd_train_s2)
 
-    p_ev = sub.add_parser("eval", help="Chấm Direct Mode (AUC/ECE/bACC/FPR@95) + tùy chọn Rationale Mode trên rep_test")
+    p_ev = sub.add_parser("eval", parents=[common], help="Chấm Direct Mode (AUC/ECE/bACC/FPR@95) + tùy chọn Rationale Mode trên rep_test")
     p_ev.add_argument("--run", required=True)
     p_ev.add_argument("--datasets", default="val,ffpp_test,celebdf")
     p_ev.add_argument("--data-root", default=None)
@@ -219,13 +221,16 @@ def main(argv=None) -> None:
     p_ev.add_argument("--batch-size", type=int, default=None)
     p_ev.set_defaults(fn=_cmd_eval)
 
-    p_in = sub.add_parser("infer", help="Suy luận 2 chế độ (Direct + Rationale) cho 1 ảnh crop mặt")
+    p_in = sub.add_parser("infer", parents=[common], help="Suy luận 2 chế độ (Direct + Rationale) cho 1 ảnh crop mặt")
     p_in.add_argument("--run", required=True)
     p_in.add_argument("--image", required=True)
     p_in.add_argument("--specialist-run", default=None)
     p_in.set_defaults(fn=_cmd_infer)
 
     a = p.parse_args(argv)
+    from ffd import progress
+
+    progress.ENABLED = not a.no_progress
     a.fn(a)
 
 
