@@ -1,0 +1,43 @@
+# Stage 1 (RTX 5060 Ti 16 GB): InternVL3-2B (họ `llava`) + raw_rep_filt đóng băng.
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: internvl3_2b_s1
+seed: 0
+
+vlm_family: llava
+vlm_class: InternVLForConditionalGeneration
+vlm_name: OpenGVLab/InternVL3-2B-hf
+vlm_image_size: 224            # hoặc 448 theo kích thước chuẩn của InternVL
+vlm_chat_template: qwen
+quant_4bit: false
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj]
+freeze_vlm_vision: true
+grad_checkpointing: true
+
+use_specialist: true
+use_mask_channel: false
+
+frames_per_video: 6
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096
+
+batch_size: 2
+grad_accum: 16
+lr_proj: 1.0e-4
+lr_lora: 5.0e-5
+weight_decay: 0.01
+warmup_frac: 0.05
+s1_epochs: 3
+s1_vocab_ce_weight: 0.1
+s1_format_warmup_steps: 250
+s1_format_loss_weight: 0.5
+patience: 2
+
+eval_batch_size: 16
+rationale_batch_size: 4

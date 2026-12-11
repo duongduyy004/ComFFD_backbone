@@ -1,0 +1,42 @@
+# Stage 1 (RTX 5060 Ti 16 GB): Gemma-3-4B-IT Multimodal (họ `gemma3`) + raw_rep_filt đóng băng.
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: gemma3_4b_s1
+seed: 0
+
+vlm_family: gemma3
+vlm_class: Gemma3ForConditionalGeneration
+vlm_name: google/gemma-3-4b-it
+vlm_chat_template: gemma
+quant_4bit: false
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj]
+freeze_vlm_vision: true
+grad_checkpointing: true
+
+use_specialist: true
+use_mask_channel: false
+
+frames_per_video: 6
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096
+
+batch_size: 1                  # Gemma-3 dùng ảnh 896x896 (256 img tokens) -> micro-batch 1 trên 16 GB
+grad_accum: 32
+lr_proj: 1.0e-4
+lr_lora: 5.0e-5
+weight_decay: 0.01
+warmup_frac: 0.05
+s1_epochs: 3
+s1_vocab_ce_weight: 0.1
+s1_format_warmup_steps: 250
+s1_format_loss_weight: 0.5
+patience: 2
+
+eval_batch_size: 8
+rationale_batch_size: 4

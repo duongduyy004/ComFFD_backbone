@@ -1,0 +1,9 @@
+# Gói bổ sung cho detector/mllm (Qwen2.5-VL-3B/7B + ForensicProjector + LoRA/GRPO).
+# Cài trong detector/.venv sau requirements-gpu.txt:
+#   python -m pip install -r requirements-mllm.txt
+# Ghi chú: `bitsandbytes` là tùy chọn (dùng khi quant_4bit: true). Trên Windows + Python 3.14 + CUDA 13.0,
+# nếu chưa có wheel `bitsandbytes`, chạy Qwen2.5-VL-3B ở pure bf16 (`quant_4bit: false`) trên RTX 5060 Ti 16 GB.
+accelerate>=1.0.0
+pillow>=10.0.0
+# Tùy chọn nếu dùng 4-bit QLoRA (đặc biệt trên Linux GPU cloud):
+# bitsandbytes>=0.45.0

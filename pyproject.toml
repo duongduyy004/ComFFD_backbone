@@ -16,7 +16,7 @@ dependencies = [
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["ffd", "ffd.data", "ffd.heads"]
+packages = ["ffd", "ffd.data", "ffd.heads", "mllm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

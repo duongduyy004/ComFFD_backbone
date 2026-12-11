@@ -1,0 +1,47 @@
+# Stage 1: Specialist-Generalist Alignment trên RTX 5060 Ti 16 GB (Qwen3.5-4B + raw_rep_filt đóng băng).
+# Chạy từ detector/:
+#   python -m mllm.cli smoke    --config configs/mllm/qwen35_4b_s1.yaml --steps 5
+#   python -m mllm.cli train-s1 --config configs/mllm/qwen35_4b_s1.yaml
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: qwen35_4b_s1
+seed: 0
+
+vlm_family: qwen_vl            # auto | qwen_vl | llava | gemma3 | causal_lm
+vlm_class: AutoModelForImageTextToText
+vlm_image_size: 256         # patch 16 x merge 2 -> lưới 8x8 = 64 token, khớp ForensicProjector
+vlm_name: Qwen/Qwen3.5-4B
+vlm_direct_prefix: "<think>\n\n</think>\n\n"   # template Qwen3.5 mặc định mở <think>; Direct mode tắt thinking (như enable_thinking=false)
+vlm_chat_template: auto
+quant_4bit: false              # pure bf16; bật true nếu có bitsandbytes
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj]   # Qwen3.5: 24 layer GatedDeltaNet + 8 full-attn
+freeze_vlm_vision: true
+grad_checkpointing: true
+
+use_specialist: true
+use_mask_channel: false        # Gate 0: dùng raw_rep_filt (không mask_loss)
+
+frames_per_video: 6
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096           # val nhanh mỗi epoch; eval cuối luôn chấm 100%
+
+batch_size: 2                  # 2 x 16 = batch hiệu dụng 32
+grad_accum: 16
+lr_proj: 1.0e-4
+lr_lora: 5.0e-5
+weight_decay: 0.01
+warmup_frac: 0.05
+s1_epochs: 3
+s1_vocab_ce_weight: 0.1
+s1_format_warmup_steps: 250
+s1_format_loss_weight: 0.5
+patience: 2
+
+eval_batch_size: 16
+rationale_batch_size: 4

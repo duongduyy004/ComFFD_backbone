@@ -1,0 +1,44 @@
+# Stage 1 (Ablation / nhẹ nhất trên RTX 5060 Ti 16 GB): Pure Text LLM (`causal_lm`, KHÔNG có VLM vision encoder).
+# Toàn bộ thông tin thị giác đi qua 67 forensic tokens của `raw_rep_filt` -> dùng để so trực tiếp với MLLM có Generalist ViT.
+# Có thể đổi sang Llama-3.2-3B-Instruct, Mistral-7B-Instruct, Gemma-2-2B-it chỉ bằng đổi `vlm_name` & `vlm_chat_template`.
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: qwen3_4b_textonly_s1
+seed: 0
+
+vlm_family: causal_lm
+vlm_class: AutoModelForCausalLM
+vlm_name: Qwen/Qwen3-4B-Instruct-2507
+vlm_chat_template: auto
+quant_4bit: false
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj]
+freeze_vlm_vision: true
+grad_checkpointing: true
+
+use_specialist: true           # bắt buộc true với causal_lm
+use_mask_channel: false
+
+frames_per_video: 6
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096
+
+batch_size: 4                  # không có vision encoder của MLLM -> chạy nhanh & nhẹ VRAM hơn
+grad_accum: 8
+lr_proj: 1.0e-4
+lr_lora: 5.0e-5
+weight_decay: 0.01
+warmup_frac: 0.05
+s1_epochs: 3
+s1_vocab_ce_weight: 0.1
+s1_format_warmup_steps: 250
+s1_format_loss_weight: 0.5
+patience: 2
+
+eval_batch_size: 32
+rationale_batch_size: 8

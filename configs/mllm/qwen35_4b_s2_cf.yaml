@@ -1,0 +1,50 @@
+# Stage 2 (Ours): Counterfactual Anti-Hallucination GRPO trên RTX 5060 Ti 16 GB (khởi tạo từ Stage 1).
+# Chạy từ detector/:
+#   python -m mllm.cli train-s2 --config configs/mllm/qwen35_4b_s2_cf.yaml
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: qwen35_4b_s2_cf
+init_from: checkpoints/mllm/qwen35_4b_s1
+seed: 0
+
+vlm_family: qwen_vl            # khớp Stage 1 (init_from)
+vlm_class: AutoModelForImageTextToText
+vlm_image_size: 256         # patch 16 x merge 2 -> lưới 8x8 = 64 token, khớp ForensicProjector
+vlm_name: Qwen/Qwen3.5-4B
+vlm_direct_prefix: "<think>\n\n</think>\n\n"   # template Qwen3.5 mặc định mở <think>; Direct mode tắt thinking (như enable_thinking=false)
+quant_4bit: false
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj]   # Qwen3.5: 24 layer GatedDeltaNet + 8 full-attn
+freeze_vlm_vision: true
+grad_checkpointing: true
+
+use_specialist: true
+use_mask_channel: false
+
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096
+
+grpo_mode: counterfactual
+grpo_steps: 600
+grpo_grad_accum: 4
+grpo_group_size: 4
+grpo_temperature: 1.0
+grpo_max_new_tokens: 120
+grpo_lr_proj: 2.0e-5
+grpo_lr_lora: 1.0e-5
+grpo_kl_coef: 0.02
+grpo_direct_anchor: 0.2
+grpo_reward_beta: 0.05
+reward_w_acc: 1.0
+reward_w_part: 1.0
+reward_w_cf: 0.5
+reward_halluc_alpha: 1.5
+grpo_eval_every: 150
+
+eval_batch_size: 16
+rationale_batch_size: 4
