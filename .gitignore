@@ -12,3 +12,4 @@ backbones/*/checkpoints/*
 !backbones/*/checkpoints/.gitkeep
 backbones/*/*/checkpoints/*
 !backbones/*/*/checkpoints/.gitkeep
+/hf_cache/

@@ -95,10 +95,16 @@ Hệ quả: ảnh 256px → lưới 8×8 = 64 token; `<think>` không bị `skip
 
 ### Cổng chọn backbone chính (chạy trên GPU, trước khi train)
 
+Model và tokenizer HF được tải vào `detector/hf_cache/`, vì `import mllm` đặt sẵn `HF_HOME`. Nếu bạn tự đặt biến
+môi trường `HF_HOME` thì giá trị đó được giữ nguyên. Lưu ý: nếu đã đặt `HF_HUB_CACHE` thì biến này được ưu tiên
+hơn `HF_HOME`.
+
 ```powershell
-# 1) Thử cài kernel cho Qwen3.5 (GatedDeltaNet); ghi lại thành công/lỗi
-.venv\Scripts\python -m pip install flash-linear-attention causal-conv1d
-.venv\Scripts\python -c "import fla, causal_conv1d; print('kernels OK')"
+# 1) Kernel cho Qwen3.5: chỉ cần fla (chunk_gated_delta_rule - phần nặng). causal-conv1d KHÔNG cần: không có wheel
+#    Windows, build cần nvcc; transformers tự dùng F.conv1d (depthwise, kernel 4) thay thế, chi phí nhỏ.
+.venv\Scripts\python -m pip install flash-linear-attention
+.venv\Scripts\python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+.venv\Scripts\python -c "from fla.ops.gated_delta_rule import chunk_gated_delta_rule; print('fla OK')"
 # 2) Smoke cả hai backbone
 py -m mllm.cli smoke --config configs/mllm/qwen3vl_4b_s1.yaml --steps 5
 py -m mllm.cli smoke --config configs/mllm/qwen35_4b_s1.yaml --steps 5
@@ -107,7 +113,7 @@ py -m mllm.cli smoke --config configs/mllm/qwen35_4b_s1.yaml --steps 5
 Ghi `peak_vram_s1`, `peak_vram_s2`, `kl` (≈ 0), giây/step, `sample_fmt_ok`, và cảnh báo fallback kernel.
 - Qwen3-VL-4B có `peak_vram_s2 ≥ 14.5 GB`: giảm `grpo_group_size` → `grpo_max_new_tokens`; vẫn vượt thì dùng 2B
   (`--set vlm_name=Qwen/Qwen3-VL-2B-Instruct --set run_name=qwen3vl_2b_s1`).
-- Mặc định backbone chính = Qwen3-VL. Chỉ đổi sang Qwen3.5 khi **đồng thời**: kernel cài được, `peak_vram_s2 < 14.5 GB`,
+- Mặc định backbone chính = Qwen3-VL. Chỉ đổi sang Qwen3.5 khi **đồng thời**: `fla` import được, `peak_vram_s2 < 14.5 GB`,
   giây/step ≤ 1.5× Qwen3-VL.
 - Lưu ý: ở Qwen3.5, forensic token phải đi qua 24 layer linear-attention (nén trạng thái); chỉ 8 layer full-attention
   đọc trực tiếp được. Unit test với mô hình tí hon khởi tạo ngẫu nhiên cho thấy tín hiệu forensic tới token cuối gần

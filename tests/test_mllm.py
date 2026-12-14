@@ -1015,3 +1015,31 @@ def test_cli_no_progress_flag(monkeypatch):
     monkeypatch.setattr(progress, "ENABLED", True)
     cli.main(["eval", "--run", "x", "--no-progress"])
     assert seen["enabled"] is False
+
+
+# ---------------------------------------------------------------- HF cache trong working directory
+def _hf_env_after_import(env_overrides):
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_HOME", "HF_HUB_CACHE")}
+    env.update(env_overrides)
+    code = (
+        "import mllm, os, huggingface_hub.constants as c;"
+        "print(os.environ.get('HF_HOME'));print(c.HF_HUB_CACHE)"
+    )
+    root = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, check=True)
+    return out.stdout.strip().splitlines(), root
+
+
+def test_import_mllm_defaults_hf_home_to_detector_hf_cache():
+    (hf_home, hub_cache), root = _hf_env_after_import({})
+    assert Path(hf_home) == root / "hf_cache"
+    assert Path(hub_cache) == root / "hf_cache" / "hub"
+
+
+def test_import_mllm_respects_user_hf_home(tmp_path):
+    (hf_home, _), _ = _hf_env_after_import({"HF_HOME": str(tmp_path)})
+    assert Path(hf_home) == tmp_path
