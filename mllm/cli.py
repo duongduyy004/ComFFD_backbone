@@ -131,7 +131,7 @@ def _cmd_eval(a):
     out = evaluate_mllm_run(
         a.run, data_root=a.data_root, specialist_run=a.specialist_run,
         datasets=datasets, eval_rep_test=a.rep_test, max_rep_pairs=a.max_rep_pairs,
-        batch_size=a.batch_size,
+        batch_size=a.batch_size, ckpt=a.ckpt,
     )
     print(out)
 
@@ -219,6 +219,8 @@ def main(argv=None) -> None:
     p_ev.add_argument("--rep-test", action="store_true")
     p_ev.add_argument("--max-rep-pairs", type=int, default=None)
     p_ev.add_argument("--batch-size", type=int, default=None)
+    p_ev.add_argument("--ckpt", default="best",
+                      help="thư mục checkpoint trong run (best, best_1a, last, last_1a); khác best thì file kết quả có hậu tố _<ckpt>")
     p_ev.set_defaults(fn=_cmd_eval)
 
     p_in = sub.add_parser("infer", parents=[common], help="Suy luận 2 chế độ (Direct + Rationale) cho 1 ảnh crop mặt")

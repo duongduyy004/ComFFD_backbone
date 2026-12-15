@@ -461,6 +461,15 @@ def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path, monkeypat
     assert set(res2["datasets"]) >= {"val", "ffpp_test", "celebdf"}
     assert res2["calibration"] is not None and "scores_val.parquet" in res2["calibration_fit_on"]
     assert res2["datasets"]["celebdf"]["calib"]
+    # ckpt khác best: file kết quả có hậu tố, không ghi đè result_mllm.json của best
+    best_bytes = res_p.read_bytes()
+    res_p3 = evaluate_mllm_run(
+        s2_dir, data_root=data_root, datasets=("val", "celebdf"),
+        eval_rep_test=False, device="cpu", batch_size=8, bootstrap_n=20, model=model, ckpt="last",
+    )
+    assert res_p3.name == "result_mllm_last.json" and (s2_dir / "scores_celebdf_last.parquet").exists()
+    assert json.loads(res_p3.read_text(encoding="utf-8"))["ckpt"] == "last"
+    assert res_p.read_bytes() == best_bytes
 
     # Kiểm chứng scores_*.parquet đọc được trực tiếp bởi ffd.calib.calibrate_run
     cal_p = calib.calibrate_run(s2_dir)

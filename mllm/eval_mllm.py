@@ -394,9 +394,12 @@ def evaluate_mllm_run(
     batch_size: int | None = None,
     bootstrap_n: int = 1000,
     model: CompFFDMLLM | None = None,
+    ckpt: str = "best",
 ) -> Path:
-    """Chấm `best/` của một run MLLM (Direct Mode + tùy chọn Rationale Mode trên `rep_test`).
-    Ghi `scores_{ds}.parquet`, `result_mllm.md`, `result_mllm.json`."""
+    """Chấm checkpoint `ckpt/` (mặc định `best/`) của một run MLLM (Direct Mode + tùy chọn Rationale Mode trên `rep_test`).
+    Ghi `scores_{ds}{sfx}.parquet`, `result_mllm{sfx}.md`, `result_mllm{sfx}.json`, với `sfx = ""` khi `ckpt == "best"`,
+    ngược lại `sfx = "_<ckpt>"` (không ghi đè kết quả của `best/`)."""
+    sfx = "" if ckpt == "best" else f"_{ckpt}"
     run_dir = Path(run_dir)
     info = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
     cfg = _cfg_from_run_info(info, data_root=data_root, specialist_run=specialist_run)
@@ -406,7 +409,7 @@ def evaluate_mllm_run(
     if model is None:
         tok = load_tokenizer(cfg)
         model = CompFFDMLLM(cfg, tokenizer=tok, device=dev)
-        best_dir = run_dir / "best"
+        best_dir = run_dir / ckpt
         if not best_dir.exists():
             raise FileNotFoundError(f"Thiếu thư mục checkpoint {best_dir}")
         model.load_trainable(best_dir)
@@ -417,7 +420,7 @@ def evaluate_mllm_run(
         df, dropped = load_eval_frames(cfg.data_root, ds)
         df = df.copy()
         df["logit"] = score_frames_direct(model, df, bs, dev, cfg.num_workers, desc=f"mllm eval {ds}").astype("float64")
-        write_parquet_atomic(df[_SCORE_COLS].reset_index(drop=True), run_dir / f"scores_{ds}.parquet")
+        write_parquet_atomic(df[_SCORE_COLS].reset_index(drop=True), run_dir / f"scores_{ds}{sfx}.parquet")
         score_dfs[ds] = (df, dropped)
 
     # Calib (T, tau) CHỈ fit trên FF++ val: lấy từ lượt chấm này, hoặc từ `scores_val.parquet` đã có của cùng run
@@ -427,8 +430,8 @@ def evaluate_mllm_run(
     vdf = None
     if "val" in score_dfs:
         vdf, cal_src = score_dfs["val"][0], "val"
-    elif (run_dir / "scores_val.parquet").exists():
-        vdf, cal_src = pd.read_parquet(run_dir / "scores_val.parquet"), "val (scores_val.parquet có sẵn)"
+    elif (run_dir / f"scores_val{sfx}.parquet").exists():
+        vdf, cal_src = pd.read_parquet(run_dir / f"scores_val{sfx}.parquet"), f"val (scores_val{sfx}.parquet có sẵn)"
     if vdf is not None and vdf["label"].nunique() == 2:
         cal = calib.fit_calibration(vdf["logit"].to_numpy(), vdf["label"].to_numpy())
     else:
@@ -443,6 +446,7 @@ def evaluate_mllm_run(
 
     res = {
         "run_name": cfg.run_name,
+        "ckpt": ckpt,
         "vlm_name": cfg.vlm_name,
         "use_specialist": cfg.use_specialist,
         "calibration_fit_on": cal_src,
@@ -462,10 +466,10 @@ def evaluate_mllm_run(
         res["rep_test_rationale"] = rat_sum
         res["rep_test_note"] = REP_TEST_NOTE
         lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in rat_recs) + ("\n" if rat_recs else "")
-        atomic_write_bytes(run_dir / "rationales_rep_test.jsonl", lines.encode("utf-8"))
+        atomic_write_bytes(run_dir / f"rationales_rep_test{sfx}.jsonl", lines.encode("utf-8"))
 
     # Gộp với kết quả cũ của cùng run: tập đã chấm trước đó (không chấm lại lần này) được giữ nguyên
-    out_p = run_dir / "result_mllm.json"
+    out_p = run_dir / f"result_mllm{sfx}.json"
     if out_p.exists():
         old_res = json.loads(out_p.read_text(encoding="utf-8"))
         merged_ds = dict(old_res.get("datasets") or {})
@@ -475,6 +479,6 @@ def evaluate_mllm_run(
             for k in ("rep_test_rationale", "rep_test_note"):
                 if k in old_res:
                     res[k] = old_res[k]
-    atomic_write_bytes(run_dir / "result_mllm.md", _result_markdown(res, cfg.run_name).encode("utf-8"))
+    atomic_write_bytes(run_dir / f"result_mllm{sfx}.md", _result_markdown(res, cfg.run_name + sfx).encode("utf-8"))
     write_json_atomic(res, out_p)
     return out_p
