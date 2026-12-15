@@ -730,6 +730,48 @@ class CompFFDMLLM(nn.Module):
                 torch.cuda.synchronize()
             prof[name] = prof.get(name, 0.0) + time.perf_counter() - t0
 
+    def _s1_suffix_list(self, prompt_txt: str) -> list[int]:
+        cache = self.__dict__.setdefault("_s1_tok_cache", {})
+        key = ("suf_list", prompt_txt, self.cfg.vlm_direct_prefix)
+        if key not in cache:
+            cache[key] = list(
+                self._encode_prompt(prompt_txt, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True)[1]
+            )
+        return cache[key]
+
+    def _s1_suffix_ids(self, prompt_txt: str, n: int, dev) -> torch.Tensor:
+        """Token đuôi của 1 truy vấn, cache sẵn trên `dev` (tránh tokenize + copy H2D mỗi micro-batch)."""
+        cache = self.__dict__.setdefault("_s1_tok_cache", {})
+        key = ("suf", prompt_txt, self.cfg.vlm_direct_prefix, int(n), str(dev))
+        if key not in cache:
+            ids = self._s1_suffix_list(prompt_txt)
+            cache[key] = torch.tensor(ids, dtype=torch.long, device=dev).unsqueeze(0).expand(int(n), -1).contiguous()
+        return cache[key]
+
+    def _s1_prefix_inputs(self, b: int, dev, vis_kw: dict, h_spec) -> tuple[dict, torch.Tensor]:
+        """`input_ids`, `mm_token_type_ids`, `position_ids` (3D M-RoPE) và `rope_deltas` của prefix Stage 1.
+        Bố cục token prefix không đổi giữa các micro-batch (chỉ phụ thuộc batch và kích thước ảnh) nên tính 1 lần
+        rồi cache: tránh `.tolist()` / `.item()` + vòng Python của `get_rope_index` mỗi lần forward."""
+        cache = self.__dict__.setdefault("_s1_tok_cache", {})
+        key = ("pre", int(b), str(dev), self.fusion_mode, self.cfg.vlm_direct_prefix,
+               tuple((k, tuple(v.shape)) for k, v in sorted(vis_kw.items()) if torch.is_tensor(v)))
+        if key not in cache:
+            prefix_ids, _ = self._encode_prompt(
+                DIRECT_PROMPT, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True
+            )
+            pre_t = torch.tensor(prefix_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(b, -1).contiguous()
+            seq_kw = self.adapter.prepare_sequence_kwargs(pre_t)
+            inner = unwrap_base(self.vlm).model
+            with self._fusion_context(h_spec, use_residual_visual_hook=False):
+                pos, deltas = inner.get_rope_index(
+                    pre_t, mm_token_type_ids=seq_kw.get("mm_token_type_ids"),
+                    image_grid_thw=vis_kw.get("image_grid_thw"), video_grid_thw=None, attention_mask=None,
+                )
+            pre_kw = {"input_ids": pre_t, "attention_mask": None, "position_ids": pos.to(dev), **seq_kw}
+            cache[key] = (pre_kw, deltas.to(dev).view(-1).clone())
+        pre_kw, deltas = cache[key]
+        return dict(pre_kw), deltas
+
     def _prefix_kv_train_enabled(self, mm_leaf) -> bool:
         """Bật prefix KV-cache khi train chỉ với `qwen3_vl` (full attention, đã kiểm exact ở nhánh eval),
         có `mm_encoder_outputs`, không bật grad checkpointing (HF ép `use_cache=False` khi checkpointing)."""
@@ -756,7 +798,10 @@ class CompFFDMLLM(nn.Module):
         mil_frac: float = 0.25,
         x_vlm: torch.Tensor | None = None,
         loss_scale: float = 1.0,
-    ) -> dict[str, float]:
+        host_has_part_gt: torch.Tensor | None = None,
+        host_y_hard: torch.Tensor | None = None,
+        defer_sync: bool = False,
+    ) -> dict:
         """Forward + backward từng truy vấn với detached leaves tại `H_spec` và `mm_encoder_outputs`.
         Gradient chảy vào `ForensicProjector`, `Vision LoRA` và `LLM LoRA` bằng ĐÚNG gradient của tổng loss
         nhưng đỉnh VRAM chỉ bằng 1 truy vấn (kể cả phần MIL max-part trên `raw fake`).
@@ -764,7 +809,11 @@ class CompFFDMLLM(nn.Module):
         `part_frac` / `mil_frac`: tỉ lệ kỳ vọng mẫu có GT vùng (real + rep) và mẫu `raw fake` trong 1 batch của sampler
         (mặc định 0.75 / 0.25 ứng với quota real 0.5, fake 0.25, rep 0.25); dùng làm mẫu số chuẩn hóa cho `backward`.
         Các giá trị LOG (`loss`, `part_bce`, `mil_bce`) là BCE trung bình thật trên số mẫu thực sự có mặt
-        (`n_part`, `n_mil`), KHÔNG bị nhân hệ số chuẩn hóa; giá trị đã chuẩn hóa dùng cho backward trả ở `*_norm`."""
+        (`n_part`, `n_mil`), KHÔNG bị nhân hệ số chuẩn hóa; giá trị đã chuẩn hóa dùng cho backward trả ở `*_norm`.
+
+        Giảm đồng bộ CPU-GPU: `host_has_part_gt` / `host_y_hard` (bản CPU của nhãn) cho phép quyết định luồng
+        điều khiển không cần đọc GPU; `defer_sync=True` trả giá trị log dạng tensor 0-chiều + cờ `finite`
+        (người gọi tự kiểm, vd. ở bước optimizer) thay vì `.item()` / raise ngay."""
         dev = x_rgb.device
         cfg = self.cfg
         b = x_rgb.shape[0]
@@ -861,12 +910,8 @@ class CompFFDMLLM(nn.Module):
         if use_prefix_kv:
             from transformers import DynamicCache
 
-            prefix_ids, _ = self._encode_prompt(
-                DIRECT_PROMPT, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True
-            )
-            pre_t = torch.tensor(prefix_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(b, -1).contiguous()
-            pre_kw = {"input_ids": pre_t, "attention_mask": torch.ones_like(pre_t)}
-            pre_kw.update(self.adapter.prepare_sequence_kwargs(pre_t))
+            pre_kw, rope_deltas = self._s1_prefix_inputs(b, dev, vis_kw, h_leaf)
+            pre_t = pre_kw["input_ids"]
             mm_pre = mm_leaf
             if self.fusion_mode == "residual" and h_leaf is not None:
                 _, spatial_n = ForensicProjector.split_tokens(h_leaf)
@@ -875,7 +920,6 @@ class CompFFDMLLM(nn.Module):
             with self._s1_section("llm_prefix_fwd"), self._fusion_context(h_leaf, use_residual_visual_hook=False):
                 pre_out = self.vlm(**pre_kw, **extra_pre, mm_encoder_outputs=mm_pre, use_cache=True, logits_to_keep=1)
             pre_cache = pre_out.past_key_values
-            rope_deltas = unwrap_base(self.vlm).model.rope_deltas.clone().to(dev).view(-1)
             l_pre = int(pre_t.shape[1])
             for layer in pre_cache.layers:
                 pair = []
@@ -892,8 +936,7 @@ class CompFFDMLLM(nn.Module):
 
         def _run_query_prefix(prompt_txt: str, idx_list: list[int] | None = None):
             n = b if idx_list is None else len(idx_list)
-            _, suf_ids = self._encode_prompt(prompt_txt, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True)
-            suf_t = torch.tensor(suf_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(n, -1).contiguous()
+            suf_t = self._s1_suffix_ids(prompt_txt, n, dev)
             l_suf = int(suf_t.shape[1])
             rd = rope_deltas if idx_list is None else rope_deltas[idx_list]
             pos = torch.arange(l_pre, l_pre + l_suf, dtype=torch.long, device=dev).view(1, 1, -1).expand(3, n, -1)
@@ -901,7 +944,7 @@ class CompFFDMLLM(nn.Module):
             kv = kv_leaf if idx_list is None else [(k[idx_list], v[idx_list]) for k, v in kv_leaf]
             out = self.vlm(
                 input_ids=suf_t,
-                attention_mask=torch.ones((n, l_pre + l_suf), dtype=torch.long, device=dev),
+                attention_mask=None,  # không padding: mask nhân quả suy từ cache_position (tránh fast_all -> sync)
                 position_ids=pos,
                 past_key_values=DynamicCache(ddp_cache_data=kv),
                 use_cache=True,
@@ -932,10 +975,7 @@ class CompFFDMLLM(nn.Module):
         # Gộp nhiều truy vấn đuôi vào 1 lượt forward/backward (chiều batch, left-pad) khi dùng prefix KV: truy vấn
         # đuôi ~46 token bị chặn bởi chi phí cố định mỗi lượt gọi (Python HF/PEFT + launch kernel), không phải FLOPs.
         def _run_queries_prefix(prompts: list[str]):
-            sufs = [
-                self._encode_prompt(p, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True)[1]
-                for p in prompts
-            ]
+            sufs = [self._s1_suffix_list(p) for p in prompts]
             nq = len(sufs)
             if nq == 1:
                 return [_run_query_prefix(prompts[0])]
@@ -969,31 +1009,36 @@ class CompFFDMLLM(nn.Module):
         chunks = [queries[i:i + q_batch] for i in range(0, len(queries), q_batch)]
 
         vocab_tgt = torch.where(y_hard == 1, self.yes_id, self.no_id)
-        bce_val = 0.0
-        loss_total_val = 0.0
-        part_bce_val = 0.0   # BCE trung bình thật (log)
-        mil_bce_val = 0.0
-        part_norm_val = 0.0  # giá trị đã chuẩn hóa (dùng cho backward)
-        mil_norm_val = 0.0
-        n_part_log = 0
-        n_mil_log = 0
-        part_sum_raw = 0.0
-        mil_sum_raw = 0.0
+        f32 = dict(device=dev, dtype=torch.float32)
+        zero = torch.zeros((), **f32)
+        bce_g_t = zero
+        loss_g_t = zero
+        part_norm_t = zero   # tổng BCE đã chuẩn hóa / 4 (dùng cho backward)
+        part_sum_t = zero    # tổng BCE thô / 4 (log)
+        mil_norm_t = zero
+        mil_sum_t = zero
+        finite_terms: list[torch.Tensor] = []
         part_logits_det: dict[str, torch.Tensor] = {}
+        n_gt = 0
+        n_rf = 0
+        mil_on = False
         if cfg.use_part_probing:
-            has_gt = has_part_gt.bool()
-            raw_fake = (~has_gt) & (y_hard == 1)
-            n_gt = int(has_gt.sum().item())
-            is_rep_gt = is_rep[has_gt].bool() if is_rep is not None else (part_targets[has_gt].max(dim=1).values > 0.5)
+            # Quyết định luồng điều khiển bằng bản CPU của nhãn (không đọc GPU)
+            hg_host = (host_has_part_gt if host_has_part_gt is not None else has_part_gt).detach().to("cpu").bool()
+            yh_host = (host_y_hard if host_y_hard is not None else y_hard).detach().to("cpu")
+            rf_host = (~hg_host) & (yh_host == 1)
+            n_gt = int(hg_host.sum())
+            n_rf = int(rf_host.sum())
+            # Trọng số mask thay cho chỉ số boolean (`z[has_gt]` gọi nonzero -> sync); cùng giá trị tổng
+            has_gt_f = has_part_gt.bool().to(torch.float32)
+            raw_fake_f = ((~has_part_gt.bool()) & (y_hard == 1)).to(torch.float32)
+            rep_mask = is_rep.bool() if is_rep is not None else (part_targets.max(dim=1).values > 0.5)
             # Mẫu số cố định = kỳ vọng số mẫu có GT vùng (real + rep = 3/4 batch). Không kẹp >= 1: với batch_size=1
             # (mọi config Stage 1) kẹp làm part loss yếu đi 25% so với trọng số thiết kế.
             denom_gt = max(float(part_frac), 1e-6) * float(b)
-            n_part_log = n_gt
             # Chuẩn hóa theo kỳ vọng số mẫu raw fake trong macro-batch (`mil_frac` * batch) để bất biến với batch_size
             denom_rf = max(float(mil_frac), 1e-6) * float(b)
-            mil_on = bool(raw_fake.any()) and cfg.s1_mil_loss_weight > 0.0
-        else:
-            mil_on = False
+            mil_on = n_rf > 0 and cfg.s1_mil_loss_weight > 0.0
         mil_done = False
 
         for chunk in chunks:
@@ -1009,39 +1054,36 @@ class CompFFDMLLM(nn.Module):
                     bce_g = F.binary_cross_entropy_with_logits(z_q, y_soft)
                     ce_vocab = F.cross_entropy(last_q, vocab_tgt)
                     loss_g = bce_g + float(cfg.s1_vocab_ce_weight) * ce_vocab
-                    if not torch.isfinite(loss_g):
-                        raise FloatingPointError("Stage 1 Global loss không hữu hạn")
                     loss_terms.append(loss_g)
-                    bce_val = float(bce_g.detach().item())
-                    loss_total_val += float(loss_g.detach().item())
+                    finite_terms.append(loss_g.detach())
+                    bce_g_t = bce_g.detach()
+                    loss_g_t = loss_g.detach()
                     continue
                 i = VALID_REGIONS.index(key)
                 part_logits_det[key] = z_q.detach()
                 z_live[key] = z_q
                 if n_gt > 0 and cfg.s1_part_loss_weight > 0.0:
-                    z_gt = z_q[has_gt]
-                    t_gt = part_targets[has_gt, i]
-                    w_rep_i = torch.where(t_gt > 0.5, w_part_pos[i], w_part_neg[i])
-                    w_i = torch.where(is_rep_gt, w_rep_i, torch.full_like(t_gt, float(w_real)))
-                    bce_sum_i = F.binary_cross_entropy_with_logits(z_gt, t_gt, weight=w_i, reduction="sum")
+                    t_i = part_targets[:, i]
+                    w_rep_i = torch.where(t_i > 0.5, w_part_pos[i], w_part_neg[i])
+                    w_i = torch.where(rep_mask, w_rep_i, torch.full_like(t_i, float(w_real))) * has_gt_f
+                    bce_sum_i = F.binary_cross_entropy_with_logits(z_q, t_i, weight=w_i, reduction="sum")
                     bce_i = bce_sum_i / denom_gt
-                    if not torch.isfinite(bce_i):
-                        raise FloatingPointError(f"Stage 1 Part loss ({key}) không hữu hạn")
                     loss_terms.append((float(cfg.s1_part_loss_weight) / len(VALID_REGIONS)) * bce_i)
-                    part_norm_val += float(bce_i.detach().item()) / len(VALID_REGIONS)
-                    part_sum_raw += float(bce_sum_i.detach().item()) / len(VALID_REGIONS)
+                    finite_terms.append(bce_i.detach())
+                    part_norm_t = part_norm_t + bce_i.detach() / len(VALID_REGIONS)
+                    part_sum_t = part_sum_t + bce_sum_i.detach() / len(VALID_REGIONS)
             # MIL max-part gộp ngay vào lượt này khi đủ 4 part (logit max-part chính là logit part đã có)
             if mil_on and len(z_live) == len(VALID_REGIONS):
-                z_rf = torch.stack([z_live[r] for r in VALID_REGIONS], dim=1)[raw_fake]
-                z_max = z_rf.gather(1, z_rf.detach().argmax(dim=1, keepdim=True)).squeeze(1)
-                bce_sum_m = F.binary_cross_entropy_with_logits(z_max, torch.ones_like(z_max), reduction="sum")
+                z_mat = torch.stack([z_live[r] for r in VALID_REGIONS], dim=1)
+                z_max = z_mat.gather(1, z_mat.detach().argmax(dim=1, keepdim=True)).squeeze(1)
+                bce_sum_m = F.binary_cross_entropy_with_logits(
+                    z_max, torch.ones_like(z_max), weight=raw_fake_f, reduction="sum"
+                )
                 bce_m = bce_sum_m / denom_rf
-                if not torch.isfinite(bce_m):
-                    raise FloatingPointError("Stage 1 MIL max-part loss không hữu hạn")
                 loss_terms.append(float(cfg.s1_mil_loss_weight) * bce_m)
-                mil_norm_val += float(bce_m.detach().item())
-                mil_sum_raw += float(bce_sum_m.detach().item())
-                n_mil_log = int(z_max.shape[0])
+                finite_terms.append(bce_m.detach())
+                mil_norm_t = mil_norm_t + bce_m.detach()
+                mil_sum_t = mil_sum_t + bce_sum_m.detach()
                 mil_done = True
             if loss_terms:
                 loss_chunk = loss_terms[0]
@@ -1052,33 +1094,35 @@ class CompFFDMLLM(nn.Module):
                         (loss_chunk * float(loss_scale)).backward()
             del outs, loss_terms, z_live
 
-        if cfg.use_part_probing:
-            if n_gt > 0:
-                part_bce_val = part_sum_raw / n_gt
-            loss_total_val += float(cfg.s1_part_loss_weight) * part_bce_val
+        if mil_on and not mil_done:
+            # Cần argmax trên GPU để chọn prompt -> 1 lần sync, chỉ ở micro-batch có raw fake
+            rf_idx = rf_host.nonzero(as_tuple=False).flatten().tolist()
+            z_mat = torch.stack([part_logits_det[r] for r in VALID_REGIONS], dim=1)  # [B, 4]
+            k_star = z_mat[rf_idx].argmax(dim=1).tolist()
+            by_k: dict[int, list[int]] = {}
+            for row_i, kv in zip(rf_idx, k_star):
+                by_k.setdefault(int(kv), []).append(int(row_i))
+            for kv, rows in by_k.items():
+                z_m, _ = _run_query(PART_PROMPTS[VALID_REGIONS[kv]], idx_list=rows)
+                bce_sum_m = F.binary_cross_entropy_with_logits(z_m, torch.ones_like(z_m), reduction="sum")
+                bce_m = bce_sum_m / denom_rf
+                finite_terms.append(bce_m.detach())
+                with self._s1_section("llm_query_bwd"):
+                    (bce_m * float(cfg.s1_mil_loss_weight) * float(loss_scale)).backward()
+                mil_norm_t = mil_norm_t + bce_m.detach()
+                mil_sum_t = mil_sum_t + bce_sum_m.detach()
+                del z_m
 
-            if mil_on and not mil_done:
-                z_mat = torch.stack([part_logits_det[r] for r in VALID_REGIONS], dim=1)  # [B, 4]
-                rf_idx = raw_fake.nonzero(as_tuple=False).flatten().tolist()
-                k_star = z_mat[rf_idx].argmax(dim=1).tolist()
-                by_k: dict[int, list[int]] = {}
-                for row_i, kv in zip(rf_idx, k_star):
-                    by_k.setdefault(int(kv), []).append(int(row_i))
-                n_mil_log = len(rf_idx)
-                for kv, rows in by_k.items():
-                    z_m, _ = _run_query(PART_PROMPTS[VALID_REGIONS[kv]], idx_list=rows)
-                    bce_sum_m = F.binary_cross_entropy_with_logits(z_m, torch.ones_like(z_m), reduction="sum")
-                    bce_m = bce_sum_m / denom_rf
-                    if not torch.isfinite(bce_m):
-                        raise FloatingPointError("Stage 1 MIL max-part loss không hữu hạn")
-                    with self._s1_section("llm_query_bwd"):
-                        (bce_m * float(cfg.s1_mil_loss_weight) * float(loss_scale)).backward()
-                    mil_norm_val += float(bce_m.detach().item())
-                    mil_sum_raw += float(bce_sum_m.detach().item())
-                    del z_m
+        part_bce_t = part_sum_t / n_gt if n_gt > 0 else zero
+        mil_bce_t = mil_sum_t / n_rf if mil_on else zero
+        loss_total_t = loss_g_t
+        if cfg.use_part_probing:
+            loss_total_t = loss_total_t + float(cfg.s1_part_loss_weight) * part_bce_t
             if mil_on:
-                mil_bce_val = mil_sum_raw / n_mil_log
-                loss_total_val += float(cfg.s1_mil_loss_weight) * mil_bce_val
+                loss_total_t = loss_total_t + float(cfg.s1_mil_loss_weight) * mil_bce_t
+        finite_t = torch.isfinite(torch.stack(finite_terms)).all() if finite_terms else torch.ones((), dtype=torch.bool, device=dev)
+        n_part_log = n_gt if cfg.use_part_probing else 0
+        n_mil_log = n_rf if mil_on else 0
 
         # Prefix KV: đẩy gradient tích lũy ở K/V leaves ngược qua prefix (LLM LoRA trên token ảnh/forensic)
         # về `h_leaf` / `mm_leaf`; phải chạy TRƯỚC bước đẩy leaves bên dưới.
@@ -1098,16 +1142,18 @@ class CompFFDMLLM(nn.Module):
             with self._s1_section("vision_proj_bwd"):
                 torch.autograd.backward([p[0] for p in grad_pairs], [p[1] for p in grad_pairs])
 
-        return {
-            "loss": loss_total_val,
-            "direct_bce": bce_val,
-            "part_bce": part_bce_val,
-            "mil_bce": mil_bce_val,
-            "part_bce_norm": part_norm_val,
-            "mil_bce_norm": mil_norm_val,
-            "n_part": n_part_log,
-            "n_mil": n_mil_log,
-        }
+        log_keys = ("loss", "direct_bce", "part_bce", "mil_bce", "part_bce_norm", "mil_bce_norm")
+        log_t = torch.stack([loss_total_t, bce_g_t, part_bce_t, mil_bce_t, part_norm_t, mil_norm_t]).detach().float()
+        if defer_sync:
+            out = {k: log_t[j] for j, k in enumerate(log_keys)}
+            out.update({"n_part": n_part_log, "n_mil": n_mil_log, "finite": finite_t})
+            return out
+        if not bool(finite_t):
+            raise FloatingPointError("Stage 1 loss (Global/Part/MIL) không hữu hạn")
+        vals = log_t.tolist()
+        out = {k: float(vals[j]) for j, k in enumerate(log_keys)}
+        out.update({"n_part": n_part_log, "n_mil": n_mil_log})
+        return out
 
     def forward_sft_loss(
         self, x_rgb: torch.Tensor, prompts: list[str], targets: list[str], *, x_vlm: torch.Tensor | None = None

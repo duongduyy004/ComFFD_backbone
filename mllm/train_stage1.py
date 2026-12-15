@@ -250,7 +250,9 @@ def train_stage1(
                     x, y_soft, y_hard, part_t, has_pgt, w_pos_d, w_neg_d,
                     is_rep=is_rep, w_real=w_real, part_frac=part_frac, mil_frac=mil_frac,
                     x_vlm=x_vlm, loss_scale=scale,
+                    host_has_part_gt=batch["has_part_gt"], host_y_hard=batch["label"], defer_sync=True,
                 )
+            fin_window.append(res["finite"])
             loss_val = res["loss"]
             bce_val = res["direct_bce"]
             part_val = res["part_bce"]
@@ -299,6 +301,8 @@ def train_stage1(
                 loss_val += float(cfg.s1_format_loss_weight) * fmt_val
         return loss_val, bce_val, part_val, mil_val, fmt_val, n_part, n_mil
 
+    fin_window: list[torch.Tensor] = []  # cờ hữu hạn (tensor GPU) của các micro-batch trong cửa sổ tích lũy
+
     def _run_pass(epoch_tag: int, desc: str, opt, sched, tparams, step0: int, step_limit: int | None, with_format: bool):
         ds.set_epoch(epoch_tag)
         sampler.set_epoch(epoch_tag)
@@ -329,6 +333,15 @@ def train_stage1(
             accum_cnt += 1
             is_last_mb = (bi == n_mb - 1)
             if accum_cnt >= cfg.grad_accum or is_last_mb:
+                # Kiểm hữu hạn gộp 1 lần/bước (thay vì sync từng truy vấn); vẫn chặn trước opt.step()
+                if fin_window:
+                    ok = bool(torch.stack(fin_window).all())
+                    fin_window.clear()
+                    if not ok:
+                        pb.close()
+                        raise FloatingPointError(
+                            f"Stage 1 loss không hữu hạn ({desc}) trong micro-batch {win_start}..{bi}"
+                        )
                 torch.nn.utils.clip_grad_norm_(tparams, 1.0)
                 opt.step()
                 sched.step()
@@ -339,6 +352,8 @@ def train_stage1(
                 if step_limit is not None and step >= step_limit:
                     break
         pb.close()
+        fin_window.clear()
+        acc = {k: (float(v) if torch.is_tensor(v) else v) for k, v in acc.items()}
         return step, acc
 
     def _validate() -> dict:

@@ -2080,3 +2080,33 @@ def test_s1_query_batch_config_validation(tmp_path):
     assert load_mllm_config(base, {"s1_query_batch": 5}).s1_query_batch == 5
     with pytest.raises(ValueError):
         load_mllm_config(base, {"s1_query_batch": 0})
+
+
+def test_defer_sync_returns_tensors_and_flags_nonfinite(tiny, tmp_path):
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(47)
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave")
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["eyes"]}))
+    x, xv = torch.rand(2, 3, 224, 224), torch.rand(2, 3, 512, 512)
+    hg, yh = torch.tensor([True, False]), torch.tensor([0, 1])
+    a = (x, torch.tensor([0.0, 1.0]), yh, torch.zeros(2, 4), hg, w_pos, w_neg)
+    kw = dict(is_rep=torch.tensor([False, False]), w_real=w_real, x_vlm=xv, host_has_part_gt=hg, host_y_hard=yh)
+    model.set_active_adapter("det")
+    model.train()
+
+    model.zero_grad(set_to_none=True)
+    r_def = model.backward_direct_parts_detached(*a, defer_sync=True, **kw)
+    model.zero_grad(set_to_none=True)
+    r_now = model.backward_direct_parts_detached(*a, **kw)
+    assert torch.is_tensor(r_def["loss"]) and bool(r_def["finite"])
+    for k in ("loss", "direct_bce", "part_bce", "mil_bce"):
+        assert float(r_def[k]) == pytest.approx(r_now[k], abs=1e-6)
+    assert (r_def["n_part"], r_def["n_mil"]) == (1, 1)
+
+    bad = (x, torch.tensor([float("nan"), 1.0]), *a[2:])
+    model.zero_grad(set_to_none=True)
+    assert not bool(model.backward_direct_parts_detached(*bad, defer_sync=True, **kw)["finite"])
+    with pytest.raises(FloatingPointError):
+        model.backward_direct_parts_detached(*bad, **kw)
