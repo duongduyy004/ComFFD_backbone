@@ -24,7 +24,7 @@ vision_lora_targets: [qkv, proj] # PA-3B: mở LoRA cho 8 block cuối ViT (gi�
 vision_lora_last_k: 8
 lr_vision_lora: 2.0e-5
 freeze_vlm_vision: true
-grad_checkpointing: true
+grad_checkpointing: false
 
 use_specialist: true
 use_mask_channel: false # Gate 0: dùng raw_rep_filt (không mask_loss)
@@ -40,8 +40,8 @@ strong_aug: true
 num_workers: 4
 val_max_frames: 4096 # val nhanh mỗi epoch; eval cuối luôn chấm 100%
 
-batch_size: 2 # 1 x 32 = batch hiệu dụng 32 (tăng lên 2x16 nếu smoke còn dư VRAM)
-grad_accum: 16
+batch_size: 1 # 1 x 32 = batch hiệu dụng 32 (tăng lên 2x16 nếu smoke còn dư VRAM)
+grad_accum: 32
 lr_proj: 1.0e-4
 lr_lora: 5.0e-5
 weight_decay: 0.01

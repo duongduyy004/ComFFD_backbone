@@ -711,6 +711,16 @@ class CompFFDMLLM(nn.Module):
             "probs": probs,
         }
 
+    def _prefix_kv_train_enabled(self, mm_leaf) -> bool:
+        """Bật prefix KV-cache khi train chỉ với `qwen3_vl` (full attention, đã kiểm exact ở nhánh eval),
+        có `mm_encoder_outputs`, không bật grad checkpointing (HF ép `use_cache=False` khi checkpointing)."""
+        if not bool(getattr(self.cfg, "s1_prefix_kv_train", False)) or mm_leaf is None:
+            return False
+        if bool(getattr(self.cfg, "grad_checkpointing", False)) or not torch.is_grad_enabled():
+            return False
+        mtype = str(getattr(unwrap_base(self.vlm).config, "model_type", "")).lower()
+        return self.adapter.family == "qwen_vl" and mtype in ("qwen3_vl", "qwen3_vl_moe")
+
     def backward_direct_parts_detached(
         self,
         x_rgb: torch.Tensor,
@@ -820,7 +830,68 @@ class CompFFDMLLM(nn.Module):
                 (x_vlm if x_vlm is not None else x_rgb)[idx_list]
             )
 
+        # Prefix KV-cache cho train: prefill phần chung (system + khối ảnh/forensic) 1 lần, tách K/V thành leaf;
+        # mỗi truy vấn chỉ chạy phần đuôi rồi backward ngay (gradient tích lũy ở K/V leaves). Cuối hàm đẩy 1 lần
+        # từ K/V về prefix -> `h_leaf` / `mm_leaf` -> ForensicProjector & Vision LoRA. Gradient trùng cách cũ khi
+        # lora_dropout=0; khi dropout>0 các truy vấn dùng chung 1 mask dropout trên prefix (cùng kỳ vọng, khác phương sai).
+        kv_src: list[torch.Tensor] = []
+        kv_leaf: list[tuple[torch.Tensor, torch.Tensor]] = []
+        use_prefix_kv = self._prefix_kv_train_enabled(mm_leaf)
+        if use_prefix_kv:
+            from transformers import DynamicCache
+
+            prefix_ids, _ = self._encode_prompt(
+                DIRECT_PROMPT, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True
+            )
+            pre_t = torch.tensor(prefix_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(b, -1).contiguous()
+            pre_kw = {"input_ids": pre_t, "attention_mask": torch.ones_like(pre_t)}
+            pre_kw.update(self.adapter.prepare_sequence_kwargs(pre_t))
+            mm_pre = mm_leaf
+            if self.fusion_mode == "residual" and h_leaf is not None:
+                _, spatial_n = ForensicProjector.split_tokens(h_leaf)
+                mm_pre = self.adapter.apply_residual_to_mm_outputs(mm_leaf, spatial_n)
+            extra_pre = {k: v for k, v in vis_kw.items() if k != "pixel_values"}
+            with self._fusion_context(h_leaf, use_residual_visual_hook=False):
+                pre_out = self.vlm(**pre_kw, **extra_pre, mm_encoder_outputs=mm_pre, use_cache=True, logits_to_keep=1)
+            pre_cache = pre_out.past_key_values
+            rope_deltas = unwrap_base(self.vlm).model.rope_deltas.clone().to(dev).view(-1)
+            l_pre = int(pre_t.shape[1])
+            for layer in pre_cache.layers:
+                pair = []
+                for t in (layer.keys, layer.values):
+                    if t.requires_grad:
+                        tl = t.detach().requires_grad_(True)
+                        kv_src.append(t)
+                        pair.append(tl)
+                    else:
+                        pair.append(t.detach())
+                kv_leaf.append((pair[0], pair[1]))
+            # Giữ đồ thị prefix qua `kv_src`; bỏ tham chiếu tới cache/output để không giữ thêm bản sao
+            del pre_out, pre_cache
+
+        def _run_query_prefix(prompt_txt: str, idx_list: list[int] | None = None):
+            n = b if idx_list is None else len(idx_list)
+            _, suf_ids = self._encode_prompt(prompt_txt, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True)
+            suf_t = torch.tensor(suf_ids, dtype=torch.long, device=dev).unsqueeze(0).expand(n, -1).contiguous()
+            l_suf = int(suf_t.shape[1])
+            rd = rope_deltas if idx_list is None else rope_deltas[idx_list]
+            pos = torch.arange(l_pre, l_pre + l_suf, dtype=torch.long, device=dev).view(1, 1, -1).expand(3, n, -1)
+            pos = pos + rd.view(1, n, 1)
+            kv = kv_leaf if idx_list is None else [(k[idx_list], v[idx_list]) for k, v in kv_leaf]
+            out = self.vlm(
+                input_ids=suf_t,
+                attention_mask=torch.ones((n, l_pre + l_suf), dtype=torch.long, device=dev),
+                position_ids=pos,
+                past_key_values=DynamicCache(ddp_cache_data=kv),
+                use_cache=True,
+                logits_to_keep=1,
+            )
+            last = out.logits[:, -1, :].float()
+            return last[:, self.yes_id] - last[:, self.no_id], last
+
         def _run_query(prompt_txt: str, idx_list: list[int] | None = None):
+            if use_prefix_kv:
+                return _run_query_prefix(prompt_txt, idx_list)
             if idx_list is None:
                 seq_kw = self.build_direct_batch(b, dev, prompt=prompt_txt)
                 out = self._forward_with_mm(seq_kw, h_leaf, vis_kw, mm_leaf, logits_to_keep=1)
@@ -910,8 +981,19 @@ class CompFFDMLLM(nn.Module):
                 mil_bce_val = mil_sum_raw / n_mil_log
                 loss_total_val += float(cfg.s1_mil_loss_weight) * mil_bce_val
 
+        # Prefix KV: đẩy gradient tích lũy ở K/V leaves ngược qua prefix (LLM LoRA trên token ảnh/forensic)
+        # về `h_leaf` / `mm_leaf`; phải chạy TRƯỚC bước đẩy leaves bên dưới.
+        if kv_src:
+            kv_leaf_flat = [t for pair in kv_leaf for t in pair if t.requires_grad]
+            kv_pairs = [(s, l.grad) for s, l in zip(kv_src, kv_leaf_flat) if l.grad is not None]
+            if kv_pairs:
+                torch.autograd.backward([p[0] for p in kv_pairs], [p[1] for p in kv_pairs])
+            del kv_pairs, kv_leaf_flat
+        kv_src.clear()
+        kv_leaf.clear()
+
         # Đẩy gradient tích lũy ở detached leaves ngược về ForensicProjector & Vision LoRA
-        grad_pairs = [(src, cln.grad) for src, cln in zip(leaf_sources, leaf_clones) if cln.grad is not None]
+        grad_pairs =[(src, cln.grad) for src, cln in zip(leaf_sources, leaf_clones) if cln.grad is not None]
         if grad_pairs:
             torch.autograd.backward([p[0] for p in grad_pairs], [p[1] for p in grad_pairs])
 

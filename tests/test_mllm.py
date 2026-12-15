@@ -1868,3 +1868,114 @@ def test_part_probing_cff_requires_global_fake_decision():
     assert summ_miss["cff"] == pytest.approx(0.0) and summ_miss["region_f1"] == pytest.approx(1.0)
     summ_hit, _ = evaluate_part_probing(_StubModel(rep_global_logit=2.0), pair_ds, batch_size=2, device="cpu")
     assert summ_hit["cff"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("fusion_mode,bs_case", [
+    ("interleave", "mix3"), ("interleave", "rawfake1"), ("interleave", "rep1"), ("residual", "mix3"),
+])
+def test_prefix_kv_train_matches_full_sequence_grads(tiny, tmp_path, fusion_mode, bs_case):
+    """`s1_prefix_kv_train=True` (prefill prefix 1 lần, K/V leaves) cho gradient trùng cách cũ chạy full-sequence
+    5-6 lần, và thực sự chỉ chạy phần đuôi ở các truy vấn (không âm thầm rơi về đường cũ)."""
+    import dataclasses
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(31)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode=fusion_mode,
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1, grad_checkpointing=False,
+    )
+    with torch.no_grad():  # LoRA B != 0 để gradient của LoRA A và của prefix không tầm thường
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.05)
+    cases = {
+        "mix3": ([0.0, 0.9, 1.0], [0, 1, 1], [[0, 0, 0, 0], [0.9, 0, 0.9, 0], [0, 0, 0, 0]],
+                 [True, True, False], [False, True, False]),
+        "rawfake1": ([1.0], [1], [[0, 0, 0, 0]], [False], [False]),
+        "rep1": ([0.9], [1], [[0, 0.9, 0, 0.9]], [True], [True]),
+    }
+    ys, yh, pt, hg, ir = cases[bs_case]
+    b = len(ys)
+    x, xv = torch.rand(b, 3, 224, 224), torch.rand(b, 3, 512, 512)
+    args = (x, torch.tensor(ys), torch.tensor(yh, dtype=torch.long), torch.tensor(pt, dtype=torch.float32),
+            torch.tensor(hg), )
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["mouth+skin"]}))
+
+    seq_lens: list[int] = []
+    orig_forward = model.vlm.forward
+
+    def spy(*a, **kw):
+        ids = kw.get("input_ids")
+        if ids is not None:
+            seq_lens.append(int(ids.shape[1]))
+        return orig_forward(*a, **kw)
+
+    model.vlm.forward = spy
+
+    def run(flag: bool):
+        model.cfg = dataclasses.replace(model.cfg, s1_prefix_kv_train=flag)
+        model.set_active_adapter("det")
+        model.train()
+        model.zero_grad(set_to_none=True)
+        seq_lens.clear()
+        res = model.backward_direct_parts_detached(
+            *args, w_pos, w_neg, is_rep=torch.tensor(ir), w_real=w_real, x_vlm=xv, loss_scale=0.5,
+        )
+        g = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+        return res, g, list(seq_lens)
+
+    res_old, g_old, lens_old = run(False)
+    res_new, g_new, lens_new = run(True)
+
+    # Đường mới: 1 lần prefill dài + các truy vấn chỉ có phần đuôi ngắn; cùng số truy vấn với đường cũ
+    assert len(lens_new) == len(lens_old) + 1
+    assert max(lens_new[1:]) < lens_new[0] < lens_old[0]
+    for k in ("loss", "direct_bce", "part_bce", "mil_bce", "n_part", "n_mil"):
+        assert res_new[k] == pytest.approx(res_old[k], abs=1e-5), k
+    assert set(g_new) == set(g_old)
+    assert any(".lora_" in n and "visual" not in n for n in g_new)
+    assert any(n.startswith("projector") for n in g_new)
+    for k in g_old:
+        assert torch.allclose(g_new[k], g_old[k], atol=1e-5, rtol=1e-4), (k, (g_new[k] - g_old[k]).abs().max().item())
+
+
+def test_prefix_kv_train_frozen_vlm_phase_and_fallbacks(tiny, tmp_path):
+    """Pha 1w (VLM đóng băng, chỉ projector học) vẫn khớp; grad_checkpointing / qwen3_5 / no_grad rơi về đường cũ."""
+    import dataclasses
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(37)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1,
+    )
+    for _, p in model.vlm.named_parameters():
+        p.requires_grad_(False)
+    x, xv = torch.rand(2, 3, 224, 224), torch.rand(2, 3, 512, 512)
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["eyes"]}))
+    kw = dict(is_rep=torch.tensor([False, False]), w_real=w_real, x_vlm=xv)
+    a = (x, torch.tensor([0.0, 1.0]), torch.tensor([0, 1]), torch.zeros(2, 4), torch.tensor([True, False]), w_pos, w_neg)
+
+    grads = []
+    for flag in (False, True):
+        model.cfg = dataclasses.replace(model.cfg, s1_prefix_kv_train=flag)
+        model.train()
+        model.zero_grad(set_to_none=True)
+        model.backward_direct_parts_detached(*a, **kw)
+        grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+    assert set(grads[0]) == set(grads[1]) and all(n.startswith("projector") for n in grads[1])
+    for k in grads[0]:
+        assert torch.allclose(grads[0][k], grads[1][k], atol=1e-5, rtol=1e-4), k
+
+    model.cfg = dataclasses.replace(model.cfg, s1_prefix_kv_train=True, grad_checkpointing=True)
+    assert not model._prefix_kv_train_enabled({"image": None})
+    model.cfg = dataclasses.replace(model.cfg, grad_checkpointing=False)
+    assert model._prefix_kv_train_enabled({"image": None})
+    assert not model._prefix_kv_train_enabled(None)
+    with torch.no_grad():
+        assert not model._prefix_kv_train_enabled({"image": None})
+
+    m35, _, _ = _make_tiny_mllm(tiny, tmp_path / "q35", model_type="qwen3_5")
+    assert not m35._prefix_kv_train_enabled({"image": None})

@@ -29,7 +29,8 @@ _TUPLE_FIELDS = (
     "s1_part_weight_clip",
 )
 _HASH_SKIP = ("data_root", "specialist_run", "ckpt_root", "init_from", "num_workers",
-              "grad_checkpointing", "run_name", "eval_batch_size", "rationale_batch_size")
+              "grad_checkpointing", "run_name", "eval_batch_size", "rationale_batch_size",
+              "s1_prefix_kv_train")
 GRPO_MODES = ("counterfactual", "outcome_only")
 WARMUP_TEMPLATES = ("diverse", "legacy")
 VLM_FAMILIES = ("auto", "qwen_vl", "llava", "gemma3", "causal_lm")
@@ -102,6 +103,7 @@ class MLLMConfig:
     use_part_probing: bool = True     # PA-O1: 1 global + 4 part queries (eyes, nose, mouth, skin)
     s1_part_loss_weight: float = 0.5
     s1_mil_loss_weight: float = 0.2
+    s1_prefix_kv_train: bool = True   # train part-probing: prefill prefix 1 lần, K/V tách leaf (gradient trùng khi lora_dropout=0, cùng kỳ vọng khi >0; chỉ qwen3_vl, tắt khi grad_checkpointing)
     s1_part_weight_clip: tuple = (0.25, 4.0)
     s1_format_warmup_steps: int = 0   # 0 = bỏ Pha 1b text khỏi Stage 1 (v2)
     s1_format_loss_weight: float = 0.5
