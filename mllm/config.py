@@ -20,12 +20,21 @@ from pathlib import Path
 import yaml
 
 _PATH_FIELDS = ("data_root", "specialist_run", "ckpt_root", "init_from")
-_TUPLE_FIELDS = ("lora_targets", "vlm_image_mean", "vlm_image_std")
+_TUPLE_FIELDS = (
+    "lora_targets",
+    "vlm_image_mean",
+    "vlm_image_std",
+    "vision_lora_targets",
+    "specialist_tap_layers",
+    "s1_part_weight_clip",
+)
 _HASH_SKIP = ("data_root", "specialist_run", "ckpt_root", "init_from", "num_workers",
               "grad_checkpointing", "run_name", "eval_batch_size", "rationale_batch_size")
 GRPO_MODES = ("counterfactual", "outcome_only")
+WARMUP_TEMPLATES = ("diverse", "legacy")
 VLM_FAMILIES = ("auto", "qwen_vl", "llava", "gemma3", "causal_lm")
 CHAT_TEMPLATES = ("auto", "qwen", "llama3", "gemma", "vicuna", "plain")
+FUSION_MODES = ("interleave", "residual", "concat")
 
 
 @dataclass(frozen=True)
@@ -41,12 +50,13 @@ class MLLMConfig:
     vlm_class: str = "AutoModelForImageTextToText"  # class trong transformers (pure text LLM: AutoModelForCausalLM)
     vlm_name: str = "Qwen/Qwen3-VL-4B-Instruct"
     vlm_revision: str | None = None
-    vlm_image_size: int | None = None               # None = tự suy theo họ model (256 Qwen3-VL/3.5 = lưới 8x8, 336 LLaVA, 896 Gemma3)
+    vlm_image_size: int | None = None               # None = tự suy theo họ model (512 Qwen3-VL/3.5 = lưới 16x16, 256 khi downsample, 336 LLaVA, 896 Gemma3)
     vlm_image_mean: tuple | None = None             # None = mặc định theo họ model
     vlm_image_std: tuple | None = None
     vlm_num_image_tokens: int | None = None         # None = tự suy từ vision_config
     vlm_chat_template: str = "auto"                 # auto | qwen | llama3 | gemma | vicuna | plain
     vlm_direct_prefix: str = ""                     # chuỗi chèn sau header assistant CHỈ ở Direct mode (Qwen3.5: "<think>\n\n</think>\n\n" để tắt thinking)
+    vlm_native_resize: bool = True                  # True = resize 1 lần từ crop gốc sang vlm_image_size (không phóng từ 224)
     answer_yes: str = "Yes"                         # từ đơn-token cho lớp Fake
     answer_no: str = "No"                           # từ đơn-token cho lớp Real
     trust_remote_code: bool = False
@@ -56,15 +66,23 @@ class MLLMConfig:
     lora_alpha: int = 32
     lora_dropout: float = 0.05
     lora_targets: tuple = ("q_proj", "k_proj", "v_proj", "o_proj")
+    vision_lora_targets: tuple = ()                 # vd. ("qkv", "proj") cho khối cuối ViT của Qwen3-VL
+    vision_lora_last_k: int = 8                     # chỉ gắn LoRA lên K block cuối của visual.blocks (giữ merger đóng băng)
+    lr_vision_lora: float = 2.0e-5
     freeze_vlm_vision: bool = True
     grad_checkpointing: bool = True
 
-    # ---- Specialist & Projector ----
+    # ---- Specialist & Projector & Fusion ----
     use_specialist: bool = True       # False cho ablation MLLM thuần không có raw_rep_filt (không dùng với causal_lm)
     use_mask_channel: bool = False    # False cho raw_rep_filt (Gate 0); True nếu dùng specialist có MaskHead
+    specialist_tap_layers: tuple = () # vd. (12, 18, 24) để gộp đa tầng CLIP ViT-L/14; rỗng = chỉ patch_last
+    fusion_mode: str = "interleave"   # interleave (PA-F1) | residual (PA-F2) | concat
+    projector_downsample: bool = False  # False = giữ nguyên 16x16 (256 spatial tokens); True = nén 2x2 xuống 8x8
+    projector_pos_2d: bool = False
+    projector_warmup_steps: int = 150   # pha 1w đầu Stage 1: chỉ mở ForensicProjector, đóng băng LoRA
 
     # ---- Dữ liệu (kế thừa Arm 1: balanced 2:1:1, rep_label=0.9, StrongAug) ----
-    frames_per_video: int = 6         # số frame/video/epoch (quay vòng giữa các epoch)
+    frames_per_video: int = 12        # số frame/video/epoch (quay vòng giữa các epoch)
     rep_label: float = 0.9
     strong_aug: bool = True
     p_jpeg: float = 0.5
@@ -72,8 +90,8 @@ class MLLMConfig:
     num_workers: int = 4
     val_max_frames: int | None = 4096  # None = toàn bộ FF++ val mỗi epoch; eval cuối luôn dùng 100%
 
-    # ---- Stage 1: Specialist-Generalist Alignment ----
-    batch_size: int = 2               # micro-batch GPU (2 x grad_accum=16 -> batch hiệu dụng 32)
+    # ---- Stage 1: Specialist-Generalist Alignment & Direct Part-Probing ----
+    batch_size: int = 2               # micro-batch GPU
     grad_accum: int = 16
     lr_proj: float = 1.0e-4
     lr_lora: float = 5.0e-5
@@ -81,11 +99,22 @@ class MLLMConfig:
     warmup_frac: float = 0.05
     s1_epochs: int = 3
     s1_vocab_ce_weight: float = 0.1
-    s1_format_warmup_steps: int = 250  # số bước optimizer cuối Stage 1 pha thêm Format/Region warm-up
+    use_part_probing: bool = True     # PA-O1: 1 global + 4 part queries (eyes, nose, mouth, skin)
+    s1_part_loss_weight: float = 0.5
+    s1_mil_loss_weight: float = 0.2
+    s1_part_weight_clip: tuple = (0.25, 4.0)
+    s1_format_warmup_steps: int = 0   # 0 = bỏ Pha 1b text khỏi Stage 1 (v2)
     s1_format_loss_weight: float = 0.5
+    # Mẫu câu đích warm-up: "diverse" (nhiều cách diễn đạt, thứ tự vùng ngẫu nhiên, KHÔNG nêu tên method FF++) |
+    # "legacy" (1 câu cố định/method — chỉ để tái lập; làm sập entropy trước GRPO).
+    s1_warmup_template: str = "diverse"
     patience: int = 2
 
-    # ---- Stage 2: Counterfactual Anti-Hallucination GRPO ----
+    # ---- Stage 2: Dual-LoRA ("explain") Diverse Warm-up + Counterfactual GRPO ----
+    dual_adapter: bool = True         # PA-E1: "det" đóng băng sau Stage 1; "explain" (LLM-only) train ở Stage 2
+    s2_warmup_steps: int = 250        # Stage 2a: SFT diverse warm-up trên adapter "explain"
+    s2_warmup_lr_lora: float = 5.0e-5
+    part_conditioned_rationale: bool = True  # chèn điểm đo thật từ "det" vào prompt của "explain"
     init_from: Path | None = None     # thư mục checkpoint Stage 1 (chứa best/projector.pt & best/lora_adapter)
     grpo_mode: str = "counterfactual"  # "counterfactual" (Ours) | "outcome_only" (baseline 2605.31192)
     grpo_steps: int = 600             # số bước cập nhật optimizer
@@ -96,7 +125,7 @@ class MLLMConfig:
     grpo_lr_proj: float = 2.0e-5
     grpo_lr_lora: float = 1.0e-5
     grpo_kl_coef: float = 0.02
-    grpo_direct_anchor: float = 0.2   # trọng số BCE Direct Mode chống quên AUC
+    grpo_direct_anchor: float = 0.2   # chỉ dùng khi dual_adapter=False; dual_adapter=True đóng băng "det"
     grpo_reward_beta: float = 0.05    # hệ số phân cấp format -> task (như α << 1 của 2605.31192)
     reward_w_acc: float = 1.0
     reward_w_part: float = 1.0
@@ -122,6 +151,10 @@ def load_mllm_config(path, overrides: dict | None = None) -> MLLMConfig:
     for k in _TUPLE_FIELDS:
         if d.get(k) is not None:
             d[k] = tuple(d[k])
+    # Không có specialist (hoặc LLM thuần text) thì chỉ concat có nghĩa: YAML không ghi fusion_mode -> mặc định concat
+    # thay vì mặc định interleave rồi báo lỗi. Ghi rõ interleave/residual vẫn bị từ chối bên dưới.
+    if "fusion_mode" not in d and (not d.get("use_specialist", True) or d.get("vlm_family") == "causal_lm"):
+        d["fusion_mode"] = "concat"
     try:
         cfg = MLLMConfig(**d)
     except TypeError as e:
@@ -130,12 +163,33 @@ def load_mllm_config(path, overrides: dict | None = None) -> MLLMConfig:
         raise ValueError(f"vlm_family phải thuộc {VLM_FAMILIES}, nhận {cfg.vlm_family!r}")
     if cfg.vlm_chat_template not in CHAT_TEMPLATES:
         raise ValueError(f"vlm_chat_template phải thuộc {CHAT_TEMPLATES}, nhận {cfg.vlm_chat_template!r}")
-    if cfg.vlm_family == "causal_lm" and not cfg.use_specialist:
-        raise ValueError("vlm_family='causal_lm' (pure text LLM) bắt buộc phải có use_specialist=true")
+    if cfg.fusion_mode not in FUSION_MODES:
+        raise ValueError(f"fusion_mode phải thuộc {FUSION_MODES}, nhận {cfg.fusion_mode!r}")
+    if cfg.vlm_family == "causal_lm":
+        if not cfg.use_specialist:
+            raise ValueError("vlm_family='causal_lm' (pure text LLM) bắt buộc phải có use_specialist=true")
+        if cfg.fusion_mode != "concat":
+            raise ValueError("vlm_family='causal_lm' chỉ hỗ trợ fusion_mode='concat'")
+    if not cfg.use_specialist and cfg.fusion_mode in ("interleave", "residual"):
+        raise ValueError(f"use_specialist=False không thể dùng fusion_mode={cfg.fusion_mode!r}")
+    if cfg.vision_lora_last_k < 0:
+        raise ValueError(f"vision_lora_last_k phải >= 0, nhận {cfg.vision_lora_last_k}")
+    if cfg.lr_vision_lora <= 0:
+        raise ValueError(f"lr_vision_lora phải > 0, nhận {cfg.lr_vision_lora}")
+    if cfg.s2_warmup_lr_lora <= 0:
+        raise ValueError(f"s2_warmup_lr_lora phải > 0, nhận {cfg.s2_warmup_lr_lora}")
+    if cfg.projector_warmup_steps < 0 or cfg.s2_warmup_steps < 0:
+        raise ValueError("projector_warmup_steps và s2_warmup_steps phải >= 0")
+    if cfg.s1_part_loss_weight < 0 or cfg.s1_mil_loss_weight < 0:
+        raise ValueError("s1_part_loss_weight và s1_mil_loss_weight phải >= 0")
+    if len(cfg.s1_part_weight_clip) != 2 or not (0.0 < cfg.s1_part_weight_clip[0] <= cfg.s1_part_weight_clip[1]):
+        raise ValueError(f"s1_part_weight_clip phải là (lo, hi) với 0 < lo <= hi, nhận {cfg.s1_part_weight_clip}")
     for k in ("vlm_image_mean", "vlm_image_std"):
         v = getattr(cfg, k)
         if v is not None and (len(v) != 3 or (k == "vlm_image_std" and min(v) <= 0)):
             raise ValueError(f"{k} phải có 3 giá trị RGB{', đều > 0' if k == 'vlm_image_std' else ''}, nhận {v}")
+    if cfg.s1_warmup_template not in WARMUP_TEMPLATES:
+        raise ValueError(f"s1_warmup_template phải thuộc {WARMUP_TEMPLATES}, nhận {cfg.s1_warmup_template!r}")
     if cfg.grpo_mode not in GRPO_MODES:
         raise ValueError(f"grpo_mode phải thuộc {GRPO_MODES}, nhận {cfg.grpo_mode!r}")
     if not 0.0 < cfg.rep_label <= 1.0:

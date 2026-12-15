@@ -9,6 +9,7 @@ Trạng thái: chưa chạy thử trên GPU/dữ liệu thật (chỉ có unit t
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -22,16 +23,27 @@ from ffd.model import Detector
 
 class FrozenSpecialist(nn.Module):
     def __init__(self, run_dir: Path | None = None, *, use_mask_channel: bool = False,
+                 tap_layers: tuple[int, ...] = (),
                  detector: Detector | None = None, vision_config=None, data_root=None,
                  device=None, bf16_on_cuda: bool = True):
         """Dựng từ `run_dir` (chứa `run_info.json` + `best.pt`) hoặc trực tiếp từ `detector` (cho unit test)."""
         super().__init__()
         self.use_mask_channel = bool(use_mask_channel)
+        self.tap_layers = tuple(int(l) for l in tap_layers)
         self.provenance: dict = {}
 
         if detector is not None:
             det = detector
-            self.provenance = {"source": "injected", "model_commit": det.trunk.commit}
+            if self.tap_layers:
+                bad = [l for l in self.tap_layers if not 1 <= l <= det.trunk.num_layers]
+                if bad:
+                    raise ValueError(f"tap_layers ngoài [1, {det.trunk.num_layers}]: {bad}")
+                det.trunk.tap_layers = self.tap_layers
+            self.provenance = {
+                "source": "injected",
+                "model_commit": det.trunk.commit,
+                "specialist_tap_layers": list(self.tap_layers),
+            }
         else:
             if run_dir is None:
                 raise ValueError("Cần truyền `run_dir` hoặc `detector`")
@@ -41,6 +53,8 @@ class FrozenSpecialist(nn.Module):
                     raise FileNotFoundError(f"Thiếu {name} trong specialist_run: {run_dir}")
             info = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8"))
             cfg = _cfg_from_info(info, data_root=data_root)
+            if self.tap_layers:
+                cfg = dataclasses.replace(cfg, tap_layers=self.tap_layers)
             torch.manual_seed(cfg.seed)
             det = Detector(cfg, vision_config=vision_config)
             if vision_config is None and info.get("model_commit") and det.trunk.commit != info.get("model_commit"):
@@ -56,6 +70,7 @@ class FrozenSpecialist(nn.Module):
                 "specialist_best_epoch": int(ck.get("epoch", -1)),
                 "specialist_arm": cfg.arm,
                 "specialist_mask_loss": bool(cfg.mask_loss),
+                "specialist_tap_layers": list(self.tap_layers),
             }
 
         if self.use_mask_channel and not hasattr(det, "mask_head"):
@@ -86,18 +101,22 @@ class FrozenSpecialist(nn.Module):
         return 0
 
     @torch.no_grad()
-    def forward(self, x_rgb: torch.Tensor) -> dict[str, torch.Tensor | None]:
-        """x_rgb: [B, 3, 224, 224] RGB thang [0, 1]. Trả dict {cls [B, D], patch_last [B, N, D], mask_prob}."""
+    def forward(self, x_rgb: torch.Tensor) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
+        """x_rgb: [B, 3, 224, 224] RGB thang [0, 1]. Trả dict {cls, patch_last, mask_prob, patch_layers}."""
         dev = x_rgb.device
         with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
             out = self.detector.trunk(x_rgb)
             mask_prob = None
             if self.use_mask_channel:
                 mask_prob = torch.sigmoid(self.detector.mask_head(out["patch_last"])).unsqueeze(1)
+        patch_layers = (
+            [out["patch"][l].detach().float() for l in self.tap_layers] if self.tap_layers else None
+        )
         return {
             "cls": out["cls"].detach().float(),
             "patch_last": out["patch_last"].detach().float(),
             "mask_prob": None if mask_prob is None else mask_prob.detach().float(),
+            "patch_layers": patch_layers,
         }
 
 

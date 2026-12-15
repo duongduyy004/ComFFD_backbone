@@ -29,13 +29,19 @@ def _load_cfg(path, sets):
 
 def _cmd_smoke(a):
     import torch
-    import torch.nn.functional as F
+    from .data import compute_intra_rep_part_weights
     from .model import CompFFDMLLM, RATIONALE_PROMPTS, load_tokenizer
-    from .rewards import parse_response
+    from .rewards import VALID_REGIONS, parse_response
+    import pandas as pd
 
     cfg = _load_cfg(a.config, a.set)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[smoke] device={dev}, family={cfg.vlm_family}, class={cfg.vlm_class}, vlm={cfg.vlm_name}, quant_4bit={cfg.quant_4bit}, specialist={cfg.use_specialist}", flush=True)
+    print(
+        f"[smoke] device={dev}, family={cfg.vlm_family}, vlm={cfg.vlm_name}, fusion={cfg.fusion_mode}, "
+        f"img_sz={cfg.vlm_image_size}, vision_lora={list(cfg.vision_lora_targets)}(k={cfg.vision_lora_last_k}), "
+        f"dual_adapter={cfg.dual_adapter}, part_probing={cfg.use_part_probing}",
+        flush=True,
+    )
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
 
@@ -43,59 +49,94 @@ def _cmd_smoke(a):
     tok = load_tokenizer(cfg)
     model = CompFFDMLLM(cfg, tokenizer=tok, device=dev)
     t_load = time.perf_counter() - t0
-    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[smoke] loaded ({model.adapter.family}) in {t_load:.1f}s | trainable={n_train:,} | img_tokens={model.adapter.n_image_tokens} | forensic_tokens={model.n_forensic_tokens}", flush=True)
+    model.set_active_adapter("det")
+    groups = model.trainable_param_groups(cfg.lr_proj, cfg.lr_lora, cfg.weight_decay, lr_vision_lora=cfg.lr_vision_lora)
+    n_train = sum(p.numel() for g in groups for p in g["params"])
+    print(
+        f"[smoke] loaded ({model.adapter.family}, fusion={model.fusion_mode}) in {t_load:.1f}s | "
+        f"trainable_det={n_train:,} | img_tokens={model.adapter.n_image_tokens} | "
+        f"forensic_tokens={model.n_forensic_tokens} | vlm_sz={getattr(model.adapter, 'img_size', None)}",
+        flush=True,
+    )
 
-    opt = torch.optim.AdamW(model.trainable_param_groups(cfg.lr_proj, cfg.lr_lora, cfg.weight_decay))
+    opt = torch.optim.AdamW(groups)
+    vlm_sz = getattr(model.adapter, "img_size", 224) if (cfg.vlm_native_resize and model.adapter.has_vision) else None
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["mouth+skin"]}))
+    w_pos, w_neg = w_pos.to(dev), w_neg.to(dev)
+
     model.train()
     t_s1 = time.perf_counter()
-    for step in range(int(a.steps)):
+    for _ in range(int(a.steps)):
         x = torch.rand(cfg.batch_size, 3, 224, 224, device=dev)
-        y = torch.randint(0, 2, (cfg.batch_size,), device=dev).float()
+        x_vlm = torch.rand(cfg.batch_size, 3, vlm_sz, vlm_sz, device=dev) if vlm_sz is not None else None
+        # Micro-batch thường (real/rep có GT vùng: chạy Part-BCE) + micro-batch raw fake (chạy MIL) mỗi bước,
+        # để peak_vram_s1 phủ cả hai nhánh loss.
+        batches = [(False, 0.5 if cfg.use_part_probing else 1.0)]
+        if cfg.use_part_probing:
+            batches.append((True, 0.5))
         opt.zero_grad(set_to_none=True)
-        with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
-            out = model.forward_direct_logit(x)
-            loss = F.binary_cross_entropy_with_logits(out["logit"], y)
-        loss.backward()
+        for is_mil, scale in batches:
+            if is_mil:
+                y_soft = torch.ones(cfg.batch_size, device=dev)
+                y_hard = torch.ones(cfg.batch_size, dtype=torch.long, device=dev)
+                has_pgt = torch.zeros(cfg.batch_size, dtype=torch.bool, device=dev)
+                is_rep = torch.zeros(cfg.batch_size, dtype=torch.bool, device=dev)
+            else:
+                y_soft = torch.randint(0, 2, (cfg.batch_size,), device=dev).float()
+                y_hard = y_soft.long()
+                has_pgt = torch.ones(cfg.batch_size, dtype=torch.bool, device=dev)
+                is_rep = (y_hard == 1)
+            part_t = torch.zeros(cfg.batch_size, len(VALID_REGIONS), device=dev)
+            with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
+                model.backward_direct_parts_detached(
+                    x, y_soft, y_hard, part_t, has_pgt, w_pos, w_neg,
+                    is_rep=is_rep, w_real=w_real, x_vlm=x_vlm, loss_scale=scale,
+                )
         opt.step()
     dt_s1 = (time.perf_counter() - t_s1) / max(1, int(a.steps))
-
-    # Thử 1 lần rollout Rationale Mode (G = grpo_group_size)
-    t_gen = time.perf_counter()
-    x1 = torch.rand(1, 3, 224, 224, device=dev)
-    with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
-        roll = model.generate_rationale(
-            x1, [RATIONALE_PROMPTS[0]], num_return_sequences=cfg.grpo_group_size,
-            do_sample=True, temperature=1.0, max_new_tokens=min(48, cfg.grpo_max_new_tokens),
-        )
-    dt_gen = time.perf_counter() - t_gen
     peak_s1_mb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 2)) if dev.type == "cuda" else 0.0
 
-    # 1 bước GRPO Stage 2 ĐẦY ĐỦ (rollout M=3 x G, policy + π_ref logprobs, backward, Direct anchor) với độ dài sinh
-    # tối đa `grpo_max_new_tokens` -> đo VRAM đỉnh thật của Stage 2 trước khi train.
-    from .train_stage2_grpo import _grpo_triplet_step
-
+    # Stage 2b rollout & GRPO trên adapter "explain" (hoặc "det" nếu dual_adapter=False)
+    target_ad = "explain" if cfg.dual_adapter else "det"
+    model.set_active_adapter(target_ad)
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
-    model.snapshot_reference()
+    model.snapshot_reference(adapter_name=target_ad)
     model.train()
-    opt.zero_grad(set_to_none=True)
-    t_s2 = time.perf_counter()
+    opt2 = torch.optim.AdamW(model.trainable_param_groups(cfg.grpo_lr_proj, cfg.grpo_lr_lora, cfg.weight_decay))
+    opt2.zero_grad(set_to_none=True)
+
+    from .train_stage2_grpo import _grpo_triplet_step
     item = {"real_image": torch.rand(3, 224, 224), "rep_image": torch.rand(3, 224, 224),
             "fake_image": torch.rand(3, 224, 224), "regions": "mouth"}
+    if vlm_sz is not None:
+        item.update({
+            "real_vlm_image": torch.rand(3, vlm_sz, vlm_sz),
+            "rep_vlm_image": torch.rand(3, vlm_sz, vlm_sz),
+            "fake_vlm_image": torch.rand(3, vlm_sz, vlm_sz),
+        })
+    t_s2 = time.perf_counter()
     s2 = _grpo_triplet_step(model, item, cfg, dev, RATIONALE_PROMPTS[0], loss_scale=1.0 / cfg.grpo_grad_accum)
     dt_s2 = time.perf_counter() - t_s2
-    opt.zero_grad(set_to_none=True)
+    opt2.zero_grad(set_to_none=True)
     peak_s2_mb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 2)) if dev.type == "cuda" else 0.0
     total_mb = (torch.cuda.get_device_properties(dev).total_memory / (1024 ** 2)) if dev.type == "cuda" else 0.0
+
+    x1 = torch.rand(1, 3, 224, 224, device=dev)
+    xv1 = torch.rand(1, 3, vlm_sz, vlm_sz, device=dev) if vlm_sz is not None else None
+    with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
+        roll = model.generate_rationale(
+            x1, [RATIONALE_PROMPTS[0]], x_vlm=xv1, num_return_sequences=1,
+            do_sample=False, max_new_tokens=min(48, cfg.grpo_max_new_tokens),
+        )
     print(
-        f"[smoke] OK | s1={dt_s1:.2f}s/mb (bs={cfg.batch_size}) | rollout(G={cfg.grpo_group_size})={dt_gen:.2f}s | "
-        f"peak_vram_s1={peak_s1_mb:.0f} MB | sample_fmt_ok={parse_response(roll['texts'][0]).format_ok}",
+        f"[smoke] S1 ({dt_s1:.2f}s/mb, bs={cfg.batch_size}) | peak_vram_s1={peak_s1_mb:.0f} MB | "
+        f"sample_fmt_ok={parse_response(roll['texts'][0]).format_ok}",
         flush=True,
     )
     print(
-        f"[smoke] GRPO step (M=3, G={cfg.grpo_group_size}, max_new_tokens={cfg.grpo_max_new_tokens}) = {dt_s2:.1f}s | "
-        f"peak_vram_s2={peak_s2_mb:.0f} MB / {total_mb:.0f} MB | kl={s2['kl_loss']:.4f} (bước đầu sau snapshot phải ~0)",
+        f"[smoke] S2 GRPO (M=3, G={cfg.grpo_group_size}, max_new_tokens={cfg.grpo_max_new_tokens}) = {dt_s2:.1f}s | "
+        f"peak_vram_s2={peak_s2_mb:.0f} MB / {total_mb:.0f} MB | kl={s2['kl_loss']:.4f}",
         flush=True,
     )
     print(f"[smoke] sample output[0]: {roll['texts'][0][:220]}", flush=True)
@@ -140,9 +181,10 @@ def _cmd_infer(a):
     import torch
     from ffd.data.transforms import eval_transform
     from ffd.io_utils import read_image
+    from .data import dual_eval_transform, format_part_conditioned_prompt
     from .eval_mllm import _cfg_from_run_info
     from .model import CompFFDMLLM, RATIONALE_PROMPTS, load_tokenizer
-    from .rewards import parse_response
+    from .rewards import VALID_REGIONS, parse_response
 
     run = Path(a.run)
     info = json.loads((run / "run_info.json").read_text(encoding="utf-8"))
@@ -150,29 +192,66 @@ def _cmd_infer(a):
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tok = load_tokenizer(cfg)
     model = CompFFDMLLM(cfg, tokenizer=tok, device=dev)
-    model.load_trainable(run / "best")
+    best_dir = run / "best"
+    avail = model.available_adapters_in_ckpt(best_dir)
+    model.load_trainable(best_dir)
     model.eval()
 
-    x = eval_transform(read_image(Path(a.image))).unsqueeze(0).to(dev)
+    raw_img = read_image(Path(a.image))
+    if cfg.vlm_native_resize and model.adapter.has_vision:
+        x_spec, x_vlm = dual_eval_transform(raw_img, getattr(model.adapter, "img_size", 512))
+        x = x_spec.unsqueeze(0).to(dev)
+        xv = x_vlm.unsqueeze(0).to(dev)
+    else:
+        x = eval_transform(raw_img).unsqueeze(0).to(dev)
+        xv = None
+
     with torch.inference_mode():
+        if cfg.dual_adapter and hasattr(model.vlm, "peft_config") and "det" in model.vlm.peft_config:
+            model.set_active_adapter("det")
         with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
-            d_out = model.forward_direct_logit(x)
-            logit = float(d_out["logit"].item())
-            prob = float(torch.sigmoid(d_out["logit"]).item())
-            rat = model.generate_rationale(
-                x, [RATIONALE_PROMPTS[0]], num_return_sequences=1,
-                do_sample=False, max_new_tokens=cfg.grpo_max_new_tokens,
+            if cfg.use_part_probing:
+                dp = model.forward_direct_parts(x, x_vlm=xv, use_prefix_cache=True)
+                logit = float(dp["logit"].item())
+                prob = float(dp["probs"]["global"].item())
+                part_probs = {r: float(dp["probs"][r].item()) for r in VALID_REGIONS}
+                max_part_prob = float(torch.sigmoid(dp["max_part_logit"]).item())
+                probe_dict = {"global": prob, **part_probs}
+            else:
+                d_out = model.forward_direct_logit(x, x_vlm=xv)
+                logit = float(d_out["logit"].item())
+                prob = float(torch.sigmoid(d_out["logit"]).item())
+                part_probs = None
+                max_part_prob = None
+                probe_dict = {"global": prob}
+
+        txt, pr = None, None
+        if (not cfg.dual_adapter) or ("explain" in avail):
+            if cfg.dual_adapter and hasattr(model.vlm, "peft_config") and "explain" in model.vlm.peft_config:
+                model.set_active_adapter("explain")
+            p_rat = (
+                format_part_conditioned_prompt(RATIONALE_PROMPTS[0], probe_dict)
+                if (cfg.part_conditioned_rationale and cfg.use_part_probing)
+                else RATIONALE_PROMPTS[0]
             )
-    txt = rat["texts"][0]
-    pr = parse_response(txt)
+            with torch.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else _null_ctx():
+                rat = model.generate_rationale(
+                    x, [p_rat], x_vlm=xv, num_return_sequences=1,
+                    do_sample=False, max_new_tokens=cfg.grpo_max_new_tokens,
+                )
+            txt = rat["texts"][0]
+            pr = parse_response(txt)
+
     res = {
         "image": str(a.image),
         "direct_logit": logit,
         "direct_prob_fake": prob,
+        "max_part_prob_fake": max_part_prob,
+        "part_probs": part_probs,
         "rationale_text": txt,
-        "format_ok": pr.format_ok,
-        "answer": pr.answer,
-        "pred_regions": sorted(pr.pred_regions),
+        "format_ok": pr.format_ok if pr is not None else None,
+        "answer": pr.answer if pr is not None else None,
+        "pred_regions": sorted(pr.pred_regions) if pr is not None else None,
     }
     print(json.dumps(res, ensure_ascii=False, indent=2))
 

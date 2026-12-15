@@ -1,0 +1,60 @@
+# Stage 1 v2 (PA-F2 Dự phòng/Ablation Residual Injection, 259 tokens): nhẹ VRAM ~2x so với interleave.
+# Chạy từ detector/:
+#   python -m mllm.cli smoke    --config configs/mllm/qwen3vl_4b_s1_residual.yaml --steps 5
+#   python -m mllm.cli train-s1 --config configs/mllm/qwen3vl_4b_s1_residual.yaml
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: qwen3vl_4b_s1_residual
+seed: 0
+
+vlm_family: qwen_vl
+vlm_class: AutoModelForImageTextToText
+vlm_image_size: 512
+vlm_native_resize: true
+vlm_name: Qwen/Qwen3-VL-4B-Instruct
+vlm_chat_template: auto
+quant_4bit: false
+
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj]
+vision_lora_targets: [qkv, proj]
+vision_lora_last_k: 8
+lr_vision_lora: 2.0e-5
+freeze_vlm_vision: true
+grad_checkpointing: true
+
+use_specialist: true
+use_mask_channel: false
+specialist_tap_layers: []
+fusion_mode: residual          # PA-F2: cộng LayerScale lên lưới 16x16 Qwen + [start, cls, end] (259 tokens)
+projector_downsample: false
+projector_pos_2d: false
+projector_warmup_steps: 150
+
+frames_per_video: 12
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096
+
+batch_size: 1
+grad_accum: 32
+lr_proj: 1.0e-4
+lr_lora: 5.0e-5
+weight_decay: 0.01
+warmup_frac: 0.05
+s1_epochs: 3
+s1_vocab_ce_weight: 0.1
+use_part_probing: true
+s1_part_loss_weight: 0.5
+s1_mil_loss_weight: 0.2
+s1_part_weight_clip: [0.25, 4.0]
+s1_format_warmup_steps: 0
+dual_adapter: true
+patience: 2
+
+eval_batch_size: 16
+rationale_batch_size: 4

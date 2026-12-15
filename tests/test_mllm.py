@@ -114,7 +114,11 @@ def qwen_tiny_config(model_type: str, tok: _MiniTokenizer):
 
 
 def _make_tiny_mllm(tiny, tmp_path, *, use_specialist: bool = True, grad_checkpointing: bool = False,
-                    use_mask_channel: bool = False, model_type: str = "qwen3_vl"):
+                    use_mask_channel: bool = False, model_type: str = "qwen3_vl",
+                    fusion_mode: str = "interleave", vision_lora_targets: tuple = (),
+                    vision_lora_last_k: int = 1, specialist_tap_layers: tuple = (),
+                    dual_adapter: bool = True, vlm_native_resize: bool = False,
+                    vlm_image_size: int | None = None, projector_downsample: bool | None = None):
     from ffd.config import TrainConfig
     from ffd.model import Detector
     from mllm.config import MLLMConfig
@@ -127,7 +131,13 @@ def _make_tiny_mllm(tiny, tmp_path, *, use_specialist: bool = True, grad_checkpo
     if use_specialist:
         dcfg = TrainConfig(data_root=tmp_path, lora_r=4, lora_alpha=8, mask_loss=use_mask_channel)
         det = Detector(dcfg, vision_config=tiny["vision_config"])
-        spec = FrozenSpecialist(detector=det, use_mask_channel=use_mask_channel)
+        spec = FrozenSpecialist(detector=det, use_mask_channel=use_mask_channel, tap_layers=specialist_tap_layers)
+
+    if projector_downsample is None:
+        # tiny qwen_tiny_config có patch_size=16, merge=2 -> 512px = 16x16 = 256 tokens (khớp lưới 16x16 của tiny CLIP)
+        projector_downsample = False
+    if vlm_image_size is None:
+        vlm_image_size = 256 if projector_downsample else 512
 
     mcfg = MLLMConfig(
         data_root=tmp_path,
@@ -135,13 +145,21 @@ def _make_tiny_mllm(tiny, tmp_path, *, use_specialist: bool = True, grad_checkpo
         ckpt_root=tmp_path / "mllm_ckpts",
         run_name="tiny_test",
         vlm_name="local-tiny-qwen",
+        vlm_image_size=vlm_image_size,
+        vlm_native_resize=vlm_native_resize,
         lora_r=4,
         lora_alpha=8,
         lora_dropout=0.0,
+        vision_lora_targets=vision_lora_targets,
+        vision_lora_last_k=vision_lora_last_k,
         freeze_vlm_vision=True,
         grad_checkpointing=grad_checkpointing,
         use_specialist=use_specialist,
         use_mask_channel=use_mask_channel,
+        specialist_tap_layers=specialist_tap_layers,
+        fusion_mode=fusion_mode,
+        projector_downsample=projector_downsample,
+        dual_adapter=dual_adapter,
         batch_size=2,
         grad_accum=1,
         num_workers=0,
@@ -199,11 +217,16 @@ def test_frozen_specialist_and_projector_shapes(tiny, tmp_path):
         assert all(not p.requires_grad for p in spec.parameters())
 
         proj = ForensicProjector(in_dim=spec.dim, llm_dim=64, grid=spec.grid, with_mask=with_mask)
-        assert proj.n_tokens == 67  # start + cls + 8x8 + end
+        assert proj.n_tokens == 259  # start + cls + 16x16 + end (v2 không nén)
         x = torch.rand(2, 3, 224, 224)
         sp = spec(x)
         h = proj(sp["cls"], sp["patch_last"], sp["mask_prob"])
-        assert h.shape == (2, 67, 64) and h.dtype == torch.float32
+        assert h.shape == (2, 259, 64) and h.dtype == torch.float32
+
+        proj_ds = ForensicProjector(in_dim=spec.dim, llm_dim=64, grid=spec.grid, with_mask=with_mask, downsample=True)
+        assert proj_ds.n_tokens == 67
+        h_ds = proj_ds(sp["cls"], sp["patch_last"], sp["mask_prob"])
+        assert h_ds.shape == (2, 67, 64) and h_ds.dtype == torch.float32
 
 
 # ------------------------------------------------------------------ 3. CompFFDMLLM core
@@ -395,7 +418,7 @@ def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path, monkeypat
     assert ece_score([0, 0, 1, 1], [0.0, 0.0, 1.0, 1.0]) == pytest.approx(0.0)
     assert fpr_at_tpr([0, 0, 0, 1, 1], [-2.0, -1.0, 0.5, 1.0, 2.0], 0.95) == pytest.approx(0.0)
 
-    model, base_cfg, _ = _make_tiny_mllm(tiny, tmp_path, use_specialist=True)
+    model, base_cfg, _ = _make_tiny_mllm(tiny, tmp_path, use_specialist=True, vlm_native_resize=True)
     s1_cfg = base_cfg.__class__(
         **{
             **base_cfg.__dict__,
@@ -404,30 +427,41 @@ def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path, monkeypat
             "frames_per_video": 2,
             "batch_size": 2,
             "grad_accum": 1,
+            "projector_warmup_steps": 1,
             "s1_epochs": 1,
-            "s1_format_warmup_steps": 1,
+            "s1_format_warmup_steps": 0,
             "val_max_frames": 16,
             "eval_batch_size": 8,
         }
     )
     s1_dir = train_stage1(s1_cfg, force=True, allow_cpu=True, device="cpu", model=model, max_opt_steps=2)
     assert (s1_dir / "done.flag").exists() and (s1_dir / "best" / "projector.pt").exists()
-    # Pha 1b chạy sau khi chọn best_1a -> best/ (Stage 2 nạp) luôn đã qua format warm-up
-    assert (s1_dir / "best_1a" / "projector.pt").exists()
+    assert (s1_dir / "best" / "lora_adapter" / "det").is_dir()
+    assert not (s1_dir / "best" / "lora_adapter" / "explain").exists()
     import json as _json
+    assert _json.loads((s1_dir / "best" / "meta.json").read_text(encoding="utf-8"))["adapters"] == ["det"]
     done = _json.loads((s1_dir / "done.flag").read_text(encoding="utf-8"))
-    assert done["phase_1b"] is not None and done["phase_1b"]["opt_steps"] == 1
+    assert done["projector_warmup_steps"] == 1 and done["phase_1b"] is None
     assert (s1_dir / "train_log.csv").exists()
-    # Run dở/đã xong không bị nối đè khi thiếu --force
     with pytest.raises(FileExistsError):
         train_stage1(s1_cfg, force=False, allow_cpu=True, device="cpu", model=model, max_opt_steps=2)
 
-    # Stage 2 GRPO chạy tiếp trên cùng model
+    # Kiểm tra bảo toàn "det" qua Stage 2 (Dual-LoRA)
+    model.set_active_adapter("det")
+    model.eval()
+    probe_x = torch.rand(2, 3, 224, 224)
+    probe_xv = torch.rand(2, 3, 512, 512)
+    with torch.no_grad():
+        det_before = model.forward_direct_parts(probe_x, x_vlm=probe_xv)["part_logits"].clone()
+
+    # Stage 2 (2a diverse warm-up + 2b PA-R2 GRPO) trên "explain"
     s2_cfg = s1_cfg.__class__(
         **{
             **s1_cfg.__dict__,
             "run_name": "e2e_s2",
             "init_from": s1_dir,
+            "s2_warmup_steps": 1,
+            "part_conditioned_rationale": True,
             "grpo_mode": "counterfactual",
             "grpo_steps": 1,
             "grpo_grad_accum": 1,
@@ -438,8 +472,16 @@ def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path, monkeypat
     )
     s2_dir = train_stage2_grpo(s2_cfg, force=True, allow_cpu=True, device="cpu", model=model)
     assert (s2_dir / "done.flag").exists() and (s2_dir / "best" / "projector.pt").exists()
-    # Vòng GRPO có thanh tiến trình theo opt step
+    assert (s2_dir / "after_2a").is_dir()
+    assert (s2_dir / "best" / "lora_adapter" / "det").is_dir()
+    assert (s2_dir / "best" / "lora_adapter" / "explain").is_dir()
     assert any(b.get("unit") == "step" and b.get("total") == 1 and "s2" in b.get("desc", "") for b in bars)
+
+    model.set_active_adapter("det")
+    model.eval()
+    with torch.no_grad():
+        det_after = model.forward_direct_parts(probe_x, x_vlm=probe_xv)["part_logits"].clone()
+    assert torch.equal(det_before, det_after)
 
     # Eval Direct Mode -> xuất scores_*.parquet tương thích ffd.calib + đủ 3 nhóm metric
     res_p = evaluate_mllm_run(
@@ -450,7 +492,8 @@ def test_e2e_stage1_stage2_eval_and_metrics(data_root, tiny, tmp_path, monkeypat
     for ds in ("val", "ffpp_test", "celebdf"):
         assert (s2_dir / f"scores_{ds}.parquet").exists()
         blk = res["datasets"][ds]
-        for key in ("auc", "auc_video", "ap", "ece", "fpr_at_tpr95", "bacc", "macro_f1", "spec", "calib"):
+        for key in ("auc", "auc_video", "ap", "ece", "fpr_at_tpr95", "bacc", "macro_f1", "spec",
+                    "auc_max_part", "auc_blend", "calib"):
             assert key in blk, (ds, key)
     # Chấm lại riêng 1 tập (không kèm val): calib lấy từ scores_val.parquet có sẵn, kết quả tập cũ được giữ
     res_p2 = evaluate_mllm_run(
@@ -513,6 +556,7 @@ def test_switch_backbone_llava_by_config_only(tiny, tmp_path):
         data_root=tmp_path, specialist_run=tmp_path, vlm_family="auto",
         vlm_class="LlavaForConditionalGeneration", vlm_name="local-llava",
         vlm_image_size=56, vlm_chat_template="vicuna",
+        fusion_mode="concat", projector_downsample=True, vlm_native_resize=False,
         lora_r=4, lora_alpha=8, lora_dropout=0.0, grad_checkpointing=False,
     )
     model = CompFFDMLLM(mcfg, tokenizer=tok, specialist=spec, vlm_config=lcfg)
@@ -636,6 +680,33 @@ def test_warmup_targets_parse_consistently():
     # FF++ fake gốc: không bịa tên vùng
     pr = parse_response(build_warmup_target(1, "raw", "", "DF"))
     assert pr.format_ok and pr.answer == "Yes" and pr.tag_regions == frozenset() and pr.pred_regions == frozenset()
+
+
+def test_diverse_warmup_targets_parse_and_vary():
+    """Template Pha 1b 'diverse': mọi tập vùng con đều parse đúng GT, ảnh real không nêu vùng, không lộ tên method,
+    và đủ đa dạng (template 'legacy' chỉ có 1 câu/method)."""
+    import itertools
+    from mllm.data import build_warmup_target
+    from mllm.rewards import VALID_REGIONS, parse_response
+
+    texts = set()
+    for k in range(1, 5):
+        for regs in itertools.combinations(VALID_REGIONS, k):
+            for v in range(60):
+                t = build_warmup_target(1, "rep", "+".join(regs), "F2F", template="diverse", variant=v)
+                pr = parse_response(t)
+                assert pr.format_ok and pr.answer == "Yes" and pr.pred_regions == frozenset(regs), t
+                assert "reenactment" not in t and "swap" not in t
+                texts.add(t)
+    assert len(texts) > 600
+    for v in range(60):
+        pr = parse_response(build_warmup_target(0, "raw", "", template="diverse", variant=v))
+        assert pr.format_ok and pr.answer == "No" and pr.pred_regions == frozenset()
+    # Tất định theo variant
+    assert (build_warmup_target(1, "rep", "eyes+skin", template="diverse", variant=3)
+            == build_warmup_target(1, "rep", "eyes+skin", template="diverse", variant=3))
+    with pytest.raises(ValueError):
+        build_warmup_target(1, "rep", "eyes", template="bogus")
 
 
 @pytest.mark.parametrize("model_type", QWEN_TYPES)
@@ -795,15 +866,53 @@ def test_grpo_triplet_step_runs(tiny, tmp_path, model_type):
     import dataclasses
 
     model, cfg, _ = _make_tiny_mllm(tiny, tmp_path, use_specialist=True, model_type=model_type)
-    cfg = dataclasses.replace(cfg, grpo_group_size=2, grpo_max_new_tokens=5)
-    model.snapshot_reference()
+    cfg = dataclasses.replace(cfg, grpo_group_size=2, grpo_max_new_tokens=5, part_conditioned_rationale=False)
+    model.set_active_adapter("explain")
+    model.snapshot_reference(adapter_name="explain")
+    # Làm lệch nhẹ trọng số policy so với π_ref để kiểm tra gradient KL chảy vào "explain" kể cả khi rollout chưa đạt fmt
+    with torch.no_grad():
+        for n, p in model.vlm.named_parameters():
+            if p.requires_grad:
+                p.add_(0.05 * torch.randn_like(p))
     model.train()
+    orig_gen = model.generate_rationale
+    gen_bs: list[int] = []
+
+    def _spy_gen(x_in, prompts_in, **kw):
+        gen_bs.append(int(x_in.shape[0]))
+        return orig_gen(x_in, prompts_in, **kw)
+
+    model.generate_rationale = _spy_gen
     item = {"real_image": torch.rand(3, 224, 224), "rep_image": torch.rand(3, 224, 224),
             "fake_image": torch.rand(3, 224, 224), "regions": "mouth"}
     out = _grpo_triplet_step(model, item, cfg, torch.device("cpu"), RATIONALE_PROMPTS[0])
+    assert gen_bs == [1, 1, 1]
     assert math.isfinite(out["loss"])
+    assert 0.0 <= out["frac_zero_adv"] <= 1.0 and out["frac_zero_adv_rep"] in (0.0, 1.0)
+    assert 1.0 / cfg.grpo_group_size <= out["uniq_text_frac"] <= 1.0
     assert any(p.grad is not None and p.grad.abs().sum() > 0
-               for n, p in model.vlm.named_parameters() if "lora_" in n)
+               for n, p in model.vlm.named_parameters() if p.requires_grad and "lora_" in n)
+
+
+def test_grpo_triplet_step_rejects_fake_without_vlm_image(tiny, tmp_path):
+    """Có fake_image nhưng thiếu fake_vlm_image phải báo lỗi rõ ràng thay vì làm lệch hàng x / x_vlm."""
+    import dataclasses
+
+    from mllm.model import RATIONALE_PROMPTS
+    from mllm.train_stage2_grpo import _grpo_triplet_step
+
+    model, cfg, _ = _make_tiny_mllm(tiny, tmp_path, use_specialist=True, model_type="qwen3_vl")
+    cfg = dataclasses.replace(cfg, grpo_group_size=2, grpo_max_new_tokens=3, part_conditioned_rationale=False)
+    model.set_active_adapter("explain")
+    model.snapshot_reference(adapter_name="explain")
+    model.train()
+    item = {
+        "real_image": torch.rand(3, 224, 224), "rep_image": torch.rand(3, 224, 224),
+        "fake_image": torch.rand(3, 224, 224), "regions": "mouth",
+        "real_vlm_image": torch.rand(3, 512, 512), "rep_vlm_image": torch.rand(3, 512, 512),
+    }
+    with pytest.raises(ValueError, match="fake_vlm_image"):
+        _grpo_triplet_step(model, item, cfg, torch.device("cpu"), RATIONALE_PROMPTS[0])
 
 
 @pytest.mark.parametrize("model_type", QWEN_TYPES)
@@ -859,11 +968,11 @@ def test_lora_coverage_qwen35(tiny, tmp_path):
 
 QWEN3_YAMLS = {
     "qwen3vl_4b_s1": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
+    "qwen3vl_4b_s1_residual": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_4b_s2_cf": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_4b_s2_outcome": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen35_4b_s1": ("qwen_vl", "Qwen/Qwen3.5-4B"),
     "qwen35_4b_s2_cf": ("qwen_vl", "Qwen/Qwen3.5-4B"),
-    "qwen3_4b_textonly_s1": ("causal_lm", "Qwen/Qwen3-4B-Instruct-2507"),
 }
 
 
@@ -875,7 +984,11 @@ def test_qwen3_yamls_load():
         cfg = load_mllm_config(cfg_dir / f"{name}.yaml")
         assert cfg.vlm_family == fam and cfg.vlm_name == repo and cfg.run_name == name
         if fam == "qwen_vl":
-            assert cfg.vlm_image_size == 256
+            assert cfg.vlm_image_size == 512
+            assert cfg.vlm_native_resize is True and cfg.projector_downsample is False
+            assert cfg.dual_adapter is True and cfg.use_part_probing is True
+            want_mode = "residual" if "residual" in name else "interleave"
+            assert cfg.fusion_mode == want_mode
         if "qwen35" in name:
             assert {"in_proj_qkv", "in_proj_z", "out_proj"} <= set(cfg.lora_targets)
         if "_s2_" in name:
@@ -1011,8 +1124,29 @@ def test_rationale_eval_has_progress_bar(tiny, tmp_path, monkeypatch):
     model, _, _ = _make_tiny_mllm(tiny, tmp_path)
     ds = [{"real_image": torch.rand(3, 224, 224), "rep_image": torch.rand(3, 224, 224), "regions": "mouth",
            "tid": f"t{i}", "frame_idx": 0, "method": "Deepfakes", "de_vis": 0.1} for i in range(3)]
-    evaluate_counterfactual_rationales(model, ds, batch_size=2, max_new_tokens=3, desc="rep_test")
+    summ, _ = evaluate_counterfactual_rationales(model, ds, batch_size=2, max_new_tokens=3, desc="rep_test")
     assert any(b.get("desc") == "rep_test" and b.get("total") == 2 for b in bars)
+    for k in ("part_bacc_rep", "part_bacc_pair", "part_bacc_rep_macro", "region_f1_const_best",
+              "n_distinct_rep_text", "n_distinct_rep_regions"):
+        assert k in summ, k
+
+
+def test_part_region_diagnostics_constant_predictor_is_chance():
+    """Bộ đoán tập vùng hằng số: Region-F1 có thể cao nhưng bACC theo vùng = 0.5 (hoặc NaN khi thiếu lớp)."""
+    import math as _m
+    from mllm.eval_mllm import part_region_diagnostics
+
+    gts = [frozenset(x) for x in (("mouth", "nose", "skin"), ("eyes", "skin"), ("skin",), ("eyes", "mouth", "skin"))]
+    const = frozenset({"mouth", "nose", "skin"})
+    d = part_region_diagnostics([const] * 4, gts, [frozenset()] * 4, ["t"] * 4)
+    for r, v in d["part_bacc_rep"].items():
+        assert _m.isnan(v) or abs(v - 0.5) < 1e-9, (r, v)
+    assert d["n_distinct_rep_text"] == 1 and d["n_distinct_rep_regions"] == 1
+    assert d["region_f1_const_best"] >= 0.7
+    # Dự đoán đúng GT -> bACC = 1 ở mọi vùng có đủ 2 lớp
+    d2 = part_region_diagnostics(gts, gts, [frozenset()] * 4, ["a", "b", "c", "d"])
+    assert all(_m.isnan(v) or v == 1.0 for v in d2["part_bacc_rep"].values())
+    assert d2["part_bacc_rep_macro"] == 1.0
 
 
 def test_cli_no_progress_flag(monkeypatch):
@@ -1052,3 +1186,685 @@ def test_import_mllm_defaults_hf_home_to_detector_hf_cache():
 def test_import_mllm_respects_user_hf_home(tmp_path):
     (hf_home, _), _ = _hf_env_after_import({"HF_HOME": str(tmp_path)})
     assert Path(hf_home) == tmp_path
+
+
+
+# ------------------------------------------------------------------ v2 Architecture Tests (15/12/2026)
+def test_dual_resolution_transform_sync():
+    from mllm.data import dual_eval_transform, dual_train_transform
+
+    img = np.random.randint(0, 256, (600, 540, 3), dtype=np.uint8)
+    x_s1, x_v1 = dual_train_transform(img, np.random.default_rng(7), 0.5, 95, strong=True, vlm_size=512)
+    x_s2, x_v2 = dual_train_transform(img, np.random.default_rng(7), 0.5, 95, strong=True, vlm_size=512)
+    assert x_s1.shape == (3, 224, 224) and x_v1.shape == (3, 512, 512)
+    assert torch.equal(x_s1, x_s2) and torch.equal(x_v1, x_v2)
+    assert x_v1.min() >= 0.0 and x_v1.max() <= 1.0
+
+    es, ev = dual_eval_transform(img, vlm_size=512)
+    assert es.shape == (3, 224, 224) and ev.shape == (3, 512, 512)
+
+
+def test_dual_train_transform_spec_matches_ffd():
+    """Nhánh specialist trùng từng bit với `train_transform` của ffd và rng tiêu thụ y hệt (cả strong lẫn JPEG)."""
+    from ffd.data.transforms import train_transform
+    from mllm.data import dual_train_transform
+
+    img = np.random.default_rng(0).integers(0, 256, (600, 540, 3), dtype=np.uint8)
+    for strong in (True, False):
+        for seed in range(40):
+            r1, r2 = np.random.default_rng(seed), np.random.default_rng(seed)
+            x_ffd, _, _ = train_transform(img, r1, 0.5, 75, strong=strong)
+            x_spec, x_vlm = dual_train_transform(img, r2, 0.5, 75, strong=strong, vlm_size=512)
+            assert torch.equal(x_ffd, x_spec), (strong, seed)
+            assert r1.random() == r2.random(), (strong, seed)
+            assert x_vlm.shape == (3, 512, 512)
+
+
+def test_dual_train_transform_vlm_is_direct_resize_and_same_flip():
+    """Không augment: x_vlm = resize thẳng từ crop gốc (không qua 224); flip đồng bộ giữa hai nhánh."""
+    from ffd.data.transforms import SIZE, to_size
+    from mllm.data import _to_rgb_tensor_any, dual_train_transform
+
+    img = np.random.default_rng(1).integers(0, 256, (600, 540, 3), dtype=np.uint8)
+    seen = set()
+    for seed in range(20):
+        x_spec, x_vlm = dual_train_transform(img, np.random.default_rng(seed), 0.0, 75, strong=False, vlm_size=512)
+        direct_v = _to_rgb_tensor_any(to_size(img, 512))
+        direct_s = _to_rgb_tensor_any(to_size(img, SIZE))
+        flip_v = torch.equal(x_vlm, direct_v.flip(-1))
+        flip_s = torch.equal(x_spec, direct_s.flip(-1))
+        assert flip_v or torch.equal(x_vlm, direct_v)
+        assert flip_s or torch.equal(x_spec, direct_s)
+        assert flip_v == flip_s
+        seen.add(flip_v)
+    assert seen == {True, False}
+
+
+def test_specialist_tap_layers_and_projector_v2(tiny, tmp_path):
+    from ffd.config import TrainConfig
+    from ffd.model import Detector
+    from mllm.projector import ForensicProjector
+    from mllm.specialist import FrozenSpecialist
+
+    det = Detector(TrainConfig(data_root=tmp_path, lora_r=4, lora_alpha=8), vision_config=tiny["vision_config"])
+    spec = FrozenSpecialist(detector=det, tap_layers=(12, 18, 24))
+    assert spec.tap_layers == (12, 18, 24)
+    assert all(not p.requires_grad for p in spec.parameters())
+
+    x = torch.rand(2, 3, 224, 224)
+    sp = spec(x)
+    assert sp["patch_layers"] is not None and len(sp["patch_layers"]) == 3
+    assert all(p.shape == (2, 256, spec.dim) for p in sp["patch_layers"])
+
+    proj = ForensicProjector(
+        in_dim=spec.dim, llm_dim=64, grid=spec.grid, downsample=False,
+        n_layers=3, layer_scale=True, init_scale=0.1,
+    )
+    assert proj.n_tokens == 259 and proj.n_spatial == 256
+    assert torch.allclose(proj.layer_logits, torch.tensor([0.0, 0.0, 2.0]))
+    assert torch.allclose(proj.spatial_scale, torch.full((1, 1, 64), 0.1))
+
+    h = proj(sp["cls"], sp["patch_last"], patch_layers=sp["patch_layers"])
+    assert h.shape == (2, 259, 64)
+    g3, sn = ForensicProjector.split_tokens(h)
+    assert g3.shape == (2, 3, 64) and sn.shape == (2, 256, 64)
+
+
+@pytest.mark.parametrize("model_type", QWEN_TYPES)
+def test_interleave_mrope_positions_and_deepstack(tiny, tmp_path, model_type):
+    from mllm.backbones import unwrap_base
+    from mllm.model import RATIONALE_PROMPTS
+
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path, model_type=model_type, fusion_mode="interleave")
+    b = model.build_direct_batch(2, torch.device("cpu"))
+    ids = b["input_ids"][0].tolist()
+    img_id = model.adapter.image_token_id
+    fp_id = model.forensic_pad_id
+
+    # Khối ảnh xen kẽ gồm 256 cặp [img_id, fp_id] liên tiếp + 2 fp ở đầu + 1 fp ở cuối
+    assert ids.count(img_id) == 256 and ids.count(fp_id) == 259
+    first_img = ids.index(img_id)
+    for k in range(256):
+        assert ids[first_img + 2 * k] == img_id and ids[first_img + 2 * k + 1] == fp_id
+    # mm_token_type_ids chỉ đánh dấu image_token_id
+    assert int((b["mm_token_type_ids"] != 0).sum()) == 2 * 256
+    assert (b["mm_token_type_ids"][b["input_ids"] == fp_id] == 0).all()
+
+    # Kiểm chứng tọa độ 3D M-RoPE qua interleaved_rope_context
+    grid = torch.tensor([[1, 32, 32], [1, 32, 32]], dtype=torch.long)
+    with model.adapter.interleaved_rope_context(model.vlm, fp_id):
+        pos_ids, deltas = unwrap_base(model.vlm).model.get_rope_index(
+            b["input_ids"], mm_token_type_ids=b["mm_token_type_ids"],
+            image_grid_thw=grid, attention_mask=b["attention_mask"],
+        )
+    assert pos_ids.shape == (3, 2, b["input_ids"].shape[1]) and deltas.shape == (2, 1)
+    # Tọa độ (h, w) của img(0,0) và fp(0,0) phải giống hệt nhau, còn trục t chênh nhau đúng 1
+    p_im0 = pos_ids[:, 0, first_img]
+    p_fp0 = pos_ids[:, 0, first_img + 1]
+    assert int(p_fp0[0] - p_im0[0]) == 1
+    assert torch.equal(p_im0[1:], p_fp0[1:])
+
+    model.eval()
+    x = torch.rand(2, 3, 224, 224)
+    kw = dict(num_return_sequences=1, do_sample=False, max_new_tokens=4)
+    both = model.generate_rationale(x, [RATIONALE_PROMPTS[0]] * 2, **kw)["texts"]
+    one = [model.generate_rationale(x[i:i + 1], [RATIONALE_PROMPTS[0]], **kw)["texts"][0] for i in range(2)]
+    assert both == one
+
+
+def test_residual_fusion_mode(tiny, tmp_path):
+    from mllm.model import RATIONALE_PROMPTS
+
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path, model_type="qwen3_vl", fusion_mode="residual")
+    assert model.n_forensic_tokens == 3
+    b = model.build_direct_batch(2, torch.device("cpu"))
+    assert int((b["input_ids"][0] == model.forensic_pad_id).sum()) == 3
+    assert int((b["input_ids"][0] == model.adapter.image_token_id).sum()) == 256
+
+    model.eval()
+    x = torch.rand(1, 3, 224, 224)
+    with torch.no_grad():
+        z1 = model.forward_direct_logit(x)["logit"].clone()
+        model.projector.spatial_scale.fill_(3.0)
+        z2 = model.forward_direct_logit(x)["logit"].clone()
+    assert (z1 - z2).abs().max() > 0
+
+    model.train()
+    out = model.forward_direct_logit(x)
+    out["logit"].sum().backward()
+    assert model.projector.spatial_scale.grad is not None and model.projector.spatial_scale.grad.abs().sum() > 0
+
+    roll = model.generate_rationale(x, [RATIONALE_PROMPTS[0]], num_return_sequences=1, do_sample=False, max_new_tokens=4)
+    assert len(roll["texts"]) == 1
+
+
+def test_vision_lora_last_k_and_frozen_merger(tiny, tmp_path):
+    from mllm.backbones import unwrap_base
+
+    # tiny qwen3_vl có 2 vision blocks (0, 1) -> last_k=1 chỉ mở LoRA ở blocks.1, giữ blocks.0 và merger đóng băng
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1, dual_adapter=True,
+    )
+    assert model.has_vision_lora
+    model.set_active_adapter("det")
+    model.train()
+    vis_trainable = [n for n, p in model.vlm.named_parameters() if p.requires_grad and "visual" in n]
+    assert vis_trainable
+    assert all("blocks.1." in n for n in vis_trainable)
+    assert not any("blocks.0." in n or "merger" in n for n in vis_trainable)
+
+    vis = unwrap_base(model.vlm).model.visual
+    assert not vis.blocks[0].training and vis.blocks[1].training
+    assert not vis.merger.training
+
+    # Khi chuyển sang "explain", mọi vision LoRA và projector phải đóng băng hoàn toàn
+    model.set_active_adapter("explain")
+    assert not any(p.requires_grad for n, p in model.vlm.named_parameters() if "visual" in n)
+    assert not any(p.requires_grad for p in model.projector.parameters())
+
+
+def test_direct_part_probing_prefix_cache_and_detached_grad_exact(tiny, tmp_path):
+    from mllm.data import compute_intra_rep_part_weights
+    from mllm.model import DIRECT_PROMPT, PART_PROMPTS
+    from mllm.rewards import VALID_REGIONS
+    import pandas as pd
+
+    torch.manual_seed(11)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1, grad_checkpointing=False,
+    )
+    x = torch.rand(3, 3, 224, 224)
+    xv = torch.rand(3, 3, 512, 512)
+
+    # 1) Prefix KV-cache khớp exact với full-sequence forward
+    model.eval()
+    with torch.no_grad():
+        fast = model.forward_direct_parts(x, x_vlm=xv, use_prefix_cache=True)
+        slow = model.forward_direct_parts(x, x_vlm=xv, use_prefix_cache=False)
+    assert torch.allclose(fast["logit"], slow["logit"], atol=1e-4)
+    assert torch.allclose(fast["part_logits"], slow["part_logits"], atol=1e-4)
+
+    # 2) Detached-leaf backward khớp exact với naive joint backward (gồm cả MIL max-part trên raw fake)
+    y_soft = torch.tensor([0.0, 0.9, 1.0])
+    y_hard = torch.tensor([0, 1, 1], dtype=torch.long)
+    part_t = torch.tensor([
+        [0.0, 0.0, 0.0, 0.0],  # real
+        [0.9, 0.0, 0.9, 0.0],  # rep (eyes+mouth)
+        [0.0, 0.0, 0.0, 0.0],  # raw fake (has_part_gt=False -> MIL)
+    ])
+    has_pgt = torch.tensor([True, True, False])
+    is_rep = torch.tensor([False, True, False])
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["mouth+skin"]}))
+
+    model.set_active_adapter("det")
+    model.train()
+    model.zero_grad(set_to_none=True)
+    model.backward_direct_parts_detached(
+        x, y_soft, y_hard, part_t, has_pgt, w_pos, w_neg,
+        is_rep=is_rep, w_real=w_real, x_vlm=xv, loss_scale=1.0,
+    )
+    grads_det = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+
+    # Naive joint backward
+    model.zero_grad(set_to_none=True)
+    og = model.forward_direct_logit(x, x_vlm=xv, prompt=DIRECT_PROMPT)
+    loss_naive = (
+        torch.nn.functional.binary_cross_entropy_with_logits(og["logit"], y_soft)
+        + model.cfg.s1_vocab_ce_weight * torch.nn.functional.cross_entropy(
+            og["last_logits"], torch.where(y_hard == 1, model.yes_id, model.no_id)
+        )
+    )
+    z_parts = torch.stack([model.forward_direct_logit(x, x_vlm=xv, prompt=PART_PROMPTS[r])["logit"] for r in VALID_REGIONS], dim=1)
+    denom_gt = 0.75 * float(x.shape[0])
+    is_rep_gt = is_rep[has_pgt]
+    for j in range(4):
+        w_rep_j = torch.where(part_t[has_pgt, j] > 0.5, w_pos[j], w_neg[j])
+        w_j = torch.where(is_rep_gt, w_rep_j, torch.full_like(part_t[has_pgt, j], w_real))
+        loss_naive = loss_naive + (model.cfg.s1_part_loss_weight / 4.0) * (
+            torch.nn.functional.binary_cross_entropy_with_logits(
+                z_parts[has_pgt, j], part_t[has_pgt, j], weight=w_j, reduction="sum"
+            ) / denom_gt
+        )
+    rf_mask = (~has_pgt) & (y_hard == 1)
+    denom_rf = 0.25 * float(x.shape[0])
+    loss_naive = loss_naive + model.cfg.s1_mil_loss_weight * (
+        torch.nn.functional.binary_cross_entropy_with_logits(
+            z_parts[rf_mask].max(dim=1).values, torch.ones(int(rf_mask.sum())), reduction="sum"
+        ) / denom_rf
+    )
+    loss_naive.backward()
+    grads_ref = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+
+    assert set(grads_det) == set(grads_ref)
+    for k in grads_ref:
+        assert torch.allclose(grads_det[k], grads_ref[k], atol=1e-4), (k, (grads_det[k] - grads_ref[k]).abs().max().item())
+
+
+def test_intra_rep_part_weights_balance_skewed_regions():
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    # skin 95% pos, eyes 5% pos -> với w_real=0.375, cân bằng (pos=0.50, rep_neg=0.25, real_neg=0.25)
+    rows = [{"source": "rep", "regions": "skin" if i < 95 else "eyes"} for i in range(100)]
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame(rows), clip=(0.25, 4.0))
+    assert w_real == pytest.approx(0.375)
+    # skin (idx 3): p=0.95 -> w_pos = 1.5/0.95, w_neg = 0.75/0.05 -> 4.0
+    assert w_pos[3] == pytest.approx(1.5 / 0.95, rel=1e-4) and w_neg[3] == pytest.approx(4.0)
+    # eyes (idx 0): p=0.05 -> w_pos = 1.5/0.05 -> 4.0, w_neg = 0.75/0.95
+    assert w_pos[0] == pytest.approx(4.0) and w_neg[0] == pytest.approx(0.75 / 0.95, rel=1e-4)
+
+
+def test_part_bce_weighting_separates_real_and_rep_and_batch_invariant(tiny, tmp_path):
+    """Kiểm `real` nhận w_real=0.375 và tổng gradient Part-BCE + MIL bất biến giữa bs=1, bs=2 và bs=4."""
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(17)
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path, grad_checkpointing=False)
+    model.set_active_adapter("det")
+    model.train()
+
+    rows = [{"source": "rep", "regions": "skin" if i < 95 else "eyes"} for i in range(100)]
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame(rows), clip=(0.25, 4.0))
+
+    # Kiểm riêng 1 mẫu real có y_soft=0 và target skin=0: gradient Part-BCE dùng w_real=0.375 thay vì w_neg[3]=4.0
+    x1 = torch.rand(1, 3, 224, 224)
+    xv1 = torch.rand(1, 3, 512, 512)
+    model.zero_grad(set_to_none=True)
+    r_real = model.backward_direct_parts_detached(
+        x1, torch.tensor([0.0]), torch.tensor([0], dtype=torch.long),
+        torch.zeros((1, 4)), torch.tensor([True]), w_pos, w_neg,
+        is_rep=torch.tensor([False]), w_real=w_real, x_vlm=xv1, loss_scale=1.0,
+    )
+    model.zero_grad(set_to_none=True)
+    r_wrong = model.backward_direct_parts_detached(
+        x1, torch.tensor([0.0]), torch.tensor([0], dtype=torch.long),
+        torch.zeros((1, 4)), torch.tensor([True]), w_pos, w_neg,
+        is_rep=torch.tensor([False]), w_real=float(w_neg[3]), x_vlm=xv1, loss_scale=1.0,
+    )
+    assert r_real["part_bce"] == pytest.approx(r_wrong["part_bce"] * (0.375 / 4.0), rel=1e-4)
+
+    x4 = torch.rand(4, 3, 224, 224)
+    xv4 = torch.rand(4, 3, 512, 512)
+    y_soft4 = torch.tensor([0.0, 1.0, 0.0, 0.9])
+    y_hard4 = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+    part_t4 = torch.tensor([
+        [0.0, 0.0, 0.0, 0.0],  # real
+        [0.0, 0.0, 0.0, 0.0],  # fake (has_part_gt=False -> MIL)
+        [0.0, 0.0, 0.0, 0.0],  # real
+        [0.0, 0.0, 0.0, 0.9],  # rep (skin)
+    ])
+    has_pgt4 = torch.tensor([True, False, True, True])
+    is_rep4 = torch.tensor([False, False, False, True])
+
+    model.zero_grad(set_to_none=True)
+    res4 = model.backward_direct_parts_detached(
+        x4, y_soft4, y_hard4, part_t4, has_pgt4, w_pos, w_neg,
+        is_rep=is_rep4, w_real=w_real, x_vlm=xv4, loss_scale=1.0,
+    )
+    grads4 = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    # Chạy 2 micro-batch bs=2 với loss_scale=0.5 -> phải khớp exact bs=4
+    model.zero_grad(set_to_none=True)
+    r2_a = model.backward_direct_parts_detached(
+        x4[:2], y_soft4[:2], y_hard4[:2], part_t4[:2], has_pgt4[:2], w_pos, w_neg,
+        is_rep=is_rep4[:2], w_real=w_real, x_vlm=xv4[:2], loss_scale=0.5,
+    )
+    r2_b = model.backward_direct_parts_detached(
+        x4[2:], y_soft4[2:], y_hard4[2:], part_t4[2:], has_pgt4[2:], w_pos, w_neg,
+        is_rep=is_rep4[2:], w_real=w_real, x_vlm=xv4[2:], loss_scale=0.5,
+    )
+    grads2 = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    # Chạy 4 micro-batch bs=1 với loss_scale=0.25 -> phải khớp exact bs=4 (gồm cả MIL ở lượt [fake])
+    model.zero_grad(set_to_none=True)
+    r1_list = [
+        model.backward_direct_parts_detached(
+            x4[i:i + 1], y_soft4[i:i + 1], y_hard4[i:i + 1], part_t4[i:i + 1], has_pgt4[i:i + 1],
+            w_pos, w_neg, is_rep=is_rep4[i:i + 1], w_real=w_real, x_vlm=xv4[i:i + 1], loss_scale=0.25,
+        )
+        for i in range(4)
+    ]
+    grads1 = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    assert 0.5 * (r2_a["part_bce_norm"] + r2_b["part_bce_norm"]) == pytest.approx(res4["part_bce_norm"], rel=1e-4)
+    assert 0.5 * (r2_a["mil_bce_norm"] + r2_b["mil_bce_norm"]) == pytest.approx(res4["mil_bce_norm"], rel=1e-4)
+    assert 0.25 * sum(r["part_bce_norm"] for r in r1_list) == pytest.approx(res4["part_bce_norm"], rel=1e-4)
+    assert 0.25 * sum(r["mil_bce_norm"] for r in r1_list) == pytest.approx(res4["mil_bce_norm"], rel=1e-4)
+    # Log là BCE trung bình thật: ở bs=1, bước raw fake log = norm * (0.25 * b / n_mil) = norm * 0.25 (không bị ×4),
+    # các bước không có raw fake log 0 và n_mil = 0.
+    assert r1_list[1]["n_mil"] == 1 and r1_list[1]["mil_bce"] == pytest.approx(r1_list[1]["mil_bce_norm"] * 0.25, rel=1e-4)
+    assert all(r1_list[i]["n_mil"] == 0 and r1_list[i]["mil_bce"] == 0.0 for i in (0, 2, 3))
+    assert res4["n_mil"] == 1 and res4["n_part"] == 3
+    for k in grads4:
+        assert torch.allclose(grads4[k], grads2[k], atol=1e-4)
+        assert torch.allclose(grads4[k], grads1[k], atol=1e-4)
+
+
+def test_vision_lora_shared_and_frozen_under_explain_adapter(tiny, tmp_path):
+    """Khi chuyển sang `"explain"`, nhánh Vision vẫn dùng Vision LoRA `"det"` đã học (không rơi về base) nhưng đóng băng 100%."""
+    torch.manual_seed(23)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1, dual_adapter=True,
+    )
+    with torch.no_grad():
+        for n, p in model.vlm.named_parameters():
+            if model.adapter.is_vision_param_name(n) and "lora_B" in n:
+                p.fill_(0.25)
+
+    xv = torch.rand(1, 3, 512, 512)
+    model.eval()
+    with torch.no_grad():
+        model.set_active_adapter("det")
+        f_det = model.adapter.encode_vision_features(model.vlm, model.adapter.prepare_vision_inputs(xv))["image"].pooler_output[0].clone()
+        model.set_active_adapter("explain")
+        f_exp = model.adapter.encode_vision_features(model.vlm, model.adapter.prepare_vision_inputs(xv))["image"].pooler_output[0].clone()
+
+    assert torch.allclose(f_det, f_exp, atol=1e-6)
+    assert not any(p.requires_grad for n, p in model.vlm.named_parameters() if model.adapter.is_vision_param_name(n))
+    model.train()
+    assert not any(p.requires_grad for n, p in model.vlm.named_parameters() if model.adapter.is_vision_param_name(n))
+    assert any(p.requires_grad for n, p in model.vlm.named_parameters() if ".explain." in n and "lora_" in n)
+
+    # Roundtrip save/load khi đang đứng ở "explain" (per-module active adapter hỗn hợp; chung seed tạo base VLM giống nhau)
+    ck = tmp_path / "ckpt_exp"
+    model.save_trainable(ck)
+    torch.manual_seed(23)
+    model2, _, _ = _make_tiny_mllm(
+        tiny, tmp_path / "m2", model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1, dual_adapter=True,
+    )
+    model2.load_trainable(ck)
+    model2.eval()
+    with torch.no_grad():
+        model2.set_active_adapter("det")
+        f2_det = model2.adapter.encode_vision_features(model2.vlm, model2.adapter.prepare_vision_inputs(xv))["image"].pooler_output[0]
+    assert torch.allclose(f_det, f2_det, atol=1e-6)
+
+
+def test_grad_checkpointing_detached_parts_and_phase1w_flows_grads(tiny, tmp_path):
+    """Kiểm tra `grad_checkpointing=True` chảy gradient chuẩn về `projector`, `vision_lora`, `llm_lora` và Pha 1w."""
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(29)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1, grad_checkpointing=True,
+    )
+    x = torch.rand(2, 3, 224, 224)
+    xv = torch.rand(2, 3, 512, 512)
+    y_soft = torch.tensor([0.0, 0.9])
+    y_hard = torch.tensor([0, 1], dtype=torch.long)
+    part_t = torch.tensor([[0.0, 0.0, 0.0, 0.0], [0.9, 0.0, 0.9, 0.0]])
+    has_pgt = torch.tensor([True, True])
+    is_rep = torch.tensor([False, True])
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["eyes+mouth"]}))
+
+    # Pha 1 joint
+    model.set_active_adapter("det")
+    model.train()
+    model.zero_grad(set_to_none=True)
+    model.backward_direct_parts_detached(
+        x, y_soft, y_hard, part_t, has_pgt, w_pos, w_neg,
+        is_rep=is_rep, w_real=w_real, x_vlm=xv, loss_scale=1.0,
+    )
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.projector.parameters())
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in model.vlm.named_parameters() if model.adapter.is_vision_param_name(n)
+    )
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in model.vlm.named_parameters() if not model.adapter.is_vision_param_name(n) and p.requires_grad
+    )
+
+    # Pha 1w: đóng băng toàn bộ VLM, chỉ mở ForensicProjector
+    for _, p in model.vlm.named_parameters():
+        p.requires_grad_(False)
+    model.zero_grad(set_to_none=True)
+    model.backward_direct_parts_detached(
+        x, y_soft, y_hard, part_t, has_pgt, w_pos, w_neg,
+        is_rep=is_rep, w_real=w_real, x_vlm=xv, loss_scale=1.0,
+    )
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.projector.parameters())
+
+
+def test_eval_rep_test_c1_and_c2_stage1_vs_stage2(tiny, tmp_path):
+    """Stage 1 `--rep-test` chỉ chạy C1 (`rep_test_part_probing`); Stage 2 chạy cả C1 lẫn C2 (`rep_test_rationale`)."""
+    import pandas as pd
+    from synth_ffpp import make_data_root
+    from mllm.eval_mllm import evaluate_mllm_run
+    from mllm.train_stage1 import train_stage1
+    from mllm.train_stage2_grpo import train_stage2_grpo
+
+    droot = make_data_root(tmp_path / "dr", seed=3)
+    raw = pd.read_parquet(droot / "ffpp" / "manifest_raw.parquet")
+    real_test = raw[(raw.split == "test") & (raw.label == 0)].reset_index(drop=True)
+    aug_tr = pd.read_parquet(droot / "ffpp" / "manifest_aug.parquet")
+    aug_tr_rep = aug_tr[aug_tr.kind == "rep"].reset_index(drop=True)
+    reg_cycle = ("eyes", "mouth+skin", "nose", "eyes+skin")
+    rep_rows = []
+    for idx, r in real_test.iloc[:4].iterrows():
+        src_row = aug_tr_rep.iloc[idx % len(aug_tr_rep)].to_dict()
+        src_row["tid"] = str(r["tid"])
+        src_row["video_id"] = str(r["tid"])
+        src_row["frame_idx"] = int(r["frame_idx"])
+        src_row["regions"] = reg_cycle[idx % len(reg_cycle)]
+        src_row["kind"] = "rep"
+        src_row["label"] = 1
+        rep_rows.append(src_row)
+    pd.DataFrame(rep_rows).to_parquet(droot / "ffpp" / "manifest_aug_test.parquet", index=False)
+
+    model, base_cfg, _ = _make_tiny_mllm(tiny, tmp_path / "m", use_specialist=True, vlm_native_resize=True)
+    s1_cfg = base_cfg.__class__(
+        **{
+            **base_cfg.__dict__,
+            "data_root": droot,
+            "run_name": "s1_rep",
+            "frames_per_video": 2,
+            "batch_size": 2,
+            "grad_accum": 1,
+            "projector_warmup_steps": 1,
+            "s1_epochs": 1,
+            "val_max_frames": 8,
+            "eval_batch_size": 4,
+        }
+    )
+    s1_dir = train_stage1(s1_cfg, force=True, allow_cpu=True, device="cpu", model=model, max_opt_steps=1)
+    assert not (s1_dir / "best" / "lora_adapter" / "explain").exists()
+
+    # Eval Stage 1 (truyền tiny model để không tải HF, nhưng avail_adapters đọc từ đĩa best/lora_adapter)
+    r1_path = evaluate_mllm_run(
+        s1_dir, data_root=droot, datasets=("val",), eval_rep_test=True,
+        max_rep_pairs=4, device="cpu", batch_size=4, bootstrap_n=10, model=model,
+    )
+    r1 = json.loads(r1_path.read_text(encoding="utf-8"))
+    assert "rep_test_part_probing" in r1
+    assert "rep_test_rationale" not in r1
+    for k in ("part_auc_rep_macro", "part_bacc_rep_macro", "region_f1", "ur_hr_rep", "cff"):
+        assert k in r1["rep_test_part_probing"], k
+
+    # Stage 2 -> Eval chạy C1 + C2
+    s2_cfg = s1_cfg.__class__(
+        **{
+            **s1_cfg.__dict__,
+            "run_name": "s2_rep",
+            "init_from": s1_dir,
+            "s2_warmup_steps": 1,
+            "grpo_steps": 1,
+            "grpo_grad_accum": 1,
+            "grpo_group_size": 2,
+            "grpo_max_new_tokens": 4,
+            "grpo_eval_every": 1,
+        }
+    )
+    s2_dir = train_stage2_grpo(s2_cfg, force=True, allow_cpu=True, device="cpu", model=model)
+    r2_path = evaluate_mllm_run(
+        s2_dir, data_root=droot, datasets=("val",), eval_rep_test=True,
+        max_rep_pairs=4, device="cpu", batch_size=4, bootstrap_n=10, model=model,
+    )
+    r2 = json.loads(r2_path.read_text(encoding="utf-8"))
+    assert "rep_test_part_probing" in r2 and "rep_test_rationale" in r2
+
+
+def test_causal_deletion_each_branch_at_own_resolution():
+    """Xoá vùng trực tiếp trên ảnh VLM gốc (không resample 224 -> VLM): ngoài vùng xoá, x_vlm giữ nguyên từng pixel."""
+    from types import SimpleNamespace
+
+    import cv2
+
+    from mllm.eval_mllm import causal_deletion_faithfulness
+
+    calls = []
+
+    class _Stub:
+        cfg = SimpleNamespace(dual_adapter=False, part_conditioned_rationale=False, use_part_probing=False)
+        training, active_adapter, vlm = False, "default", SimpleNamespace()
+
+        def eval(self):
+            return self
+
+        def train(self, mode=True):
+            return self
+
+        def forward_direct_logit(self, x, x_vlm=None):
+            calls.append((x.clone(), None if x_vlm is None else x_vlm.clone()))
+            return {"logit": torch.zeros(len(x))}
+
+        def generate_rationale(self, x, prompts, **kw):
+            return {"texts": ["<think>t</think><regions>[mouth]</regions><answer>Yes</answer>"] * len(x)}
+
+    imgs = torch.rand(1, 3, 224, 224)
+    imgs_vlm = torch.rand(1, 3, 512, 512)
+    m = np.zeros((224, 224), dtype=bool)
+    m[150:200, 60:160] = True
+    out = causal_deletion_faithfulness(_Stub(), imgs, [{"mouth": m}], images_vlm=imgs_vlm, max_new_tokens=4)
+    assert out["n_evaluated"] == 1
+    x_c, v_c = calls[1]  # calls[0] = base, calls[1] = cited, calls[2] = random
+    assert v_c.shape == (1, 3, 512, 512) and x_c.shape == (1, 3, 224, 224)
+    mv = cv2.resize(m.astype(np.uint8), (512, 512), interpolation=cv2.INTER_NEAREST).astype(bool)
+    keep = torch.from_numpy(~mv)
+    assert torch.equal(v_c[0][:, keep], imgs_vlm[0][:, keep])
+    assert torch.equal(x_c[0][:, torch.from_numpy(~m)], imgs[0][:, torch.from_numpy(~m)])
+    assert not torch.equal(v_c[0], imgs_vlm[0])
+
+
+def test_param_groups_named_for_lr_logging(tiny, tmp_path):
+    """Mỗi param group mang tên để train_log ghi LR theo tên, không theo vị trí."""
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path, model_type="qwen3_vl")
+    names = [g["name"] for g in model.trainable_param_groups(1e-4, 1e-5, 0.0, lr_vision_lora=2e-5)]
+    assert names[0] == "proj" and "llm_lora" in names and len(names) == len(set(names))
+    assert [g["name"] for g in model.trainable_param_groups(1e-4, 1e-5, 0.0, projector_only=True)] == ["proj"]
+
+
+def test_grpo_single_adapter_vision_lora_uses_grpo_lr(tiny, tmp_path, monkeypatch):
+    """dual_adapter=False: optimizer GRPO đặt vision LoRA ở `grpo_lr_lora`, không lấy `lr_vision_lora` của Stage 1."""
+    from synth_ffpp import make_data_root
+    from mllm.train_stage1 import train_stage1
+    from mllm.train_stage2_grpo import train_stage2_grpo
+
+    droot = make_data_root(tmp_path / "dr", seed=5)
+    model, base_cfg, _ = _make_tiny_mllm(
+        tiny, tmp_path / "m", vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1,
+        dual_adapter=False, vlm_native_resize=True,
+    )
+    s1_cfg = base_cfg.__class__(**{
+        **base_cfg.__dict__, "data_root": droot, "run_name": "s1_single", "frames_per_video": 2,
+        "batch_size": 2, "grad_accum": 1, "projector_warmup_steps": 1, "s1_epochs": 1,
+        "s1_format_warmup_steps": 0, "val_max_frames": 8, "eval_batch_size": 4, "lr_vision_lora": 3e-5,
+    })
+    s1_dir = train_stage1(s1_cfg, force=True, allow_cpu=True, device="cpu", model=model, max_opt_steps=1)
+
+    seen: list[list[tuple[str, float]]] = []
+    orig_adamw = torch.optim.AdamW
+
+    def _rec_adamw(groups, **kw):
+        opt = orig_adamw(groups, **kw)
+        seen.append([(g.get("name"), float(g["lr"])) for g in opt.param_groups])
+        return opt
+
+    monkeypatch.setattr(torch.optim, "AdamW", _rec_adamw)
+    s2_cfg = s1_cfg.__class__(**{
+        **s1_cfg.__dict__, "run_name": "s2_single", "init_from": s1_dir, "grpo_steps": 1, "grpo_grad_accum": 1,
+        "grpo_group_size": 2, "grpo_max_new_tokens": 4, "grpo_eval_every": 1,
+        "grpo_lr_proj": 2e-5, "grpo_lr_lora": 7e-6,
+    })
+    train_stage2_grpo(s2_cfg, force=True, allow_cpu=True, device="cpu", model=model)
+    grpo_groups = dict(seen[-1])
+    assert grpo_groups["vis_lora"] == pytest.approx(7e-6)
+    assert grpo_groups["llm_lora"] == pytest.approx(7e-6)
+
+
+def test_pure_mllm_yaml_defaults_to_concat(tmp_path):
+    """use_specialist=false không ghi fusion_mode -> concat; ghi rõ interleave vẫn bị từ chối."""
+    from mllm.config import load_mllm_config
+
+    base = Path(__file__).resolve().parents[1] / "configs" / "mllm" / "qwen3vl_4b_s1.yaml"
+    txt = "\n".join(l for l in base.read_text(encoding="utf-8").splitlines() if not l.startswith("fusion_mode:"))
+    p = tmp_path / "pure.yaml"
+    p.write_text(txt, encoding="utf-8")
+    assert load_mllm_config(p, {"use_specialist": False}).fusion_mode == "concat"
+    assert load_mllm_config(p).fusion_mode == "interleave"
+    with pytest.raises(ValueError):
+        load_mllm_config(p, {"use_specialist": False, "fusion_mode": "interleave"})
+
+
+def test_projector_single_tap_layer_is_used():
+    """Một tap layer duy nhất: projector dùng đúng tầng đó, không rơi về patch_last."""
+    from mllm.projector import ForensicProjector
+
+    torch.manual_seed(0)
+    proj = ForensicProjector(in_dim=8, llm_dim=16, grid=4, n_layers=1)
+    cls, last, tap = torch.randn(1, 8), torch.randn(1, 16, 8), torch.randn(1, 16, 8)
+    out_tap = proj(cls, last, None, [tap])
+    assert not torch.allclose(out_tap, proj(cls, last, None, None))
+    assert torch.allclose(out_tap, proj(cls, tap, None, None))
+
+
+def test_spread_indices_cover_whole_set():
+    from mllm.eval_mllm import _spread_indices
+
+    sel = _spread_indices(1000, 128)
+    assert len(sel) == 128 and sel[0] == 0 and sel[-1] == 999
+    assert list(_spread_indices(10, None)) == list(range(10)) == list(_spread_indices(10, 50))
+
+
+def test_part_probing_cff_requires_global_fake_decision():
+    """CFF của C1 phải khớp C2: đầu global đoán sai Real (prob < 0.5) trên rep thì CFF = 0 dù part trúng đúng vùng."""
+    from types import SimpleNamespace
+    from mllm.eval_mllm import evaluate_part_probing
+
+    class _StubModel(torch.nn.Module):
+        def __init__(self, rep_global_logit: float):
+            super().__init__()
+            self._p = torch.nn.Parameter(torch.zeros(1))
+            self.cfg = SimpleNamespace(dual_adapter=False)
+            self.active_adapter = "det"
+            self.vlm = SimpleNamespace()
+            self.rep_global_logit = rep_global_logit
+
+        def forward_direct_parts(self, x, *, x_vlm=None, use_prefix_cache=True):
+            b = x.shape[0]
+            # Quy ước trong test: ảnh có mean > 0.5 là rep, <= 0.5 là real
+            is_rep = (x.mean(dim=(1, 2, 3)) > 0.5)
+            z_g = torch.where(is_rep, torch.full((b,), self.rep_global_logit), torch.full((b,), -3.0))
+            part_l = torch.full((b, 4), -3.0)
+            part_l[is_rep, 2] = 3.0  # mouth = True
+            return {"logit": z_g, "part_logits": part_l}
+
+    pair_ds = [{
+        "real_image": torch.zeros(3, 224, 224),
+        "rep_image": torch.ones(3, 224, 224),
+        "regions": "mouth",
+        "tid": "001",
+        "frame_idx": 0,
+        "method": "DF",
+    }]
+    summ_miss, _ = evaluate_part_probing(_StubModel(rep_global_logit=-1.0), pair_ds, batch_size=2, device="cpu")
+    assert summ_miss["cff"] == pytest.approx(0.0) and summ_miss["region_f1"] == pytest.approx(1.0)
+    summ_hit, _ = evaluate_part_probing(_StubModel(rep_global_logit=2.0), pair_ds, batch_size=2, device="cpu")
+    assert summ_hit["cff"] == pytest.approx(1.0)

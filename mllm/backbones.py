@@ -12,6 +12,9 @@ Trạng thái: chưa chạy thử trên GPU/dữ liệu thật (chỉ có unit t
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import contextlib
+import copy
+import re
 from typing import Callable
 
 import torch
@@ -132,89 +135,131 @@ def build_prompt_sequence(
     prompt_text: str,
     target_text: str | None = None,
     assistant_prefix: str = "",
-) -> tuple[list[int], int]:
-    """Dựng chuỗi token ID đa họ chat (`qwen`, `llama3`, `gemma`, `vicuna`, `plain`). Trả `(ids, prompt_len)`."""
-    ids: list[int] = []
+    fusion_mode: str = "concat",
+    return_split: bool = False,
+) -> tuple[list[int], int] | tuple[list[int], list[int]]:
+    """Dựng chuỗi token ID đa họ chat (`qwen`, `llama3`, `gemma`, `vicuna`, `plain`).
+
+    Hỗ trợ 3 kiểu ghép khối thị giác (`fusion_mode`):
+    - `"concat"`: `[<vis_start>, N_img * img_tok, <vis_end>]` rồi `[N_spec * fp_tok]`.
+    - `"interleave"`: `[fp_start, fp_cls, <vis_start>, (img_0, fp_0), ..., <vis_end>, fp_end]`
+      (yêu cầu `n_forensic_tokens == n_image_tokens + 3`).
+    - `"residual"`: `[fp_start, fp_cls, <vis_start>, N_img * img_tok, <vis_end>, fp_end]`
+      (yêu cầu `n_forensic_tokens == 3`).
+    Khi `return_split=True`, trả `(prefix_ids, suffix_ids)` trong đó `prefix_ids` là phần chung tới hết khối ảnh/forensic.
+    """
+    prefix_ids: list[int] = []
     style = detect_chat_template(tokenizer, chat_style)
     bos_id = getattr(tokenizer, "bos_token_id", None)
     eos_id = getattr(tokenizer, "eos_token_id", None)
 
     if style == "qwen":
         im_start = _require_special(tokenizer, style, "<|im_start|>")
-        im_end = _require_special(tokenizer, style, "<|im_end|>")
-        ids.append(im_start)
-        ids.extend(tokenizer.encode("user\n", add_special_tokens=False))
+        _require_special(tokenizer, style, "<|im_end|>")
+        prefix_ids.append(im_start)
+        prefix_ids.extend(tokenizer.encode("user\n", add_special_tokens=False))
     elif style == "llama3":
         if bos_id is not None:
-            ids.append(int(bos_id))
-        ids.append(_require_special(tokenizer, style, "<|start_header_id|>"))
-        ids.extend(tokenizer.encode("user", add_special_tokens=False))
-        ids.append(_require_special(tokenizer, style, "<|end_header_id|>"))
-        ids.extend(tokenizer.encode("\n\n", add_special_tokens=False))
+            prefix_ids.append(int(bos_id))
+        prefix_ids.append(_require_special(tokenizer, style, "<|start_header_id|>"))
+        prefix_ids.extend(tokenizer.encode("user", add_special_tokens=False))
+        prefix_ids.append(_require_special(tokenizer, style, "<|end_header_id|>"))
+        prefix_ids.extend(tokenizer.encode("\n\n", add_special_tokens=False))
     elif style == "gemma":
         if bos_id is not None:
-            ids.append(int(bos_id))
-        ids.append(_require_special(tokenizer, style, "<start_of_turn>"))
-        ids.extend(tokenizer.encode("user\n", add_special_tokens=False))
+            prefix_ids.append(int(bos_id))
+        prefix_ids.append(_require_special(tokenizer, style, "<start_of_turn>"))
+        prefix_ids.extend(tokenizer.encode("user\n", add_special_tokens=False))
     elif style == "vicuna":
         if bos_id is not None:
-            ids.append(int(bos_id))
-        ids.extend(tokenizer.encode("USER: ", add_special_tokens=False))
+            prefix_ids.append(int(bos_id))
+        prefix_ids.extend(tokenizer.encode("USER: ", add_special_tokens=False))
     else:
         if bos_id is not None and bos_id != getattr(tokenizer, "pad_token_id", None):
-            ids.append(int(bos_id))
+            prefix_ids.append(int(bos_id))
 
-    # Khối ảnh của MLLM (nếu backbone có vision encoder)
-    if image_token_id is not None and n_image_tokens > 0:
+    has_img = image_token_id is not None and n_image_tokens > 0
+    has_fp = forensic_pad_id is not None and n_forensic_tokens > 0
+    if fusion_mode == "interleave" and has_img and has_fp:
+        if n_forensic_tokens != n_image_tokens + 3:
+            raise ValueError(
+                f"fusion_mode='interleave' cần n_forensic_tokens == n_image_tokens + 3 "
+                f"(nhận {n_forensic_tokens} vs {n_image_tokens})"
+            )
+        fp = int(forensic_pad_id)
+        im = int(image_token_id)
+        prefix_ids.extend([fp, fp])  # start_emb, proj(cls)
         if vision_start_id is not None and vision_start_id >= 0:
-            ids.append(int(vision_start_id))
-        ids.extend([int(image_token_id)] * int(n_image_tokens))
+            prefix_ids.append(int(vision_start_id))
+        for _ in range(int(n_image_tokens)):
+            prefix_ids.append(im)
+            prefix_ids.append(fp)
         if vision_end_id is not None and vision_end_id >= 0:
-            ids.append(int(vision_end_id))
+            prefix_ids.append(int(vision_end_id))
+        prefix_ids.append(fp)  # end_emb
+    elif fusion_mode == "residual" and has_img and has_fp:
+        if n_forensic_tokens != 3:
+            raise ValueError(f"fusion_mode='residual' cần n_forensic_tokens == 3, nhận {n_forensic_tokens}")
+        fp = int(forensic_pad_id)
+        prefix_ids.extend([fp, fp])  # start_emb, proj(cls)
+        if vision_start_id is not None and vision_start_id >= 0:
+            prefix_ids.append(int(vision_start_id))
+        prefix_ids.extend([int(image_token_id)] * int(n_image_tokens))
+        if vision_end_id is not None and vision_end_id >= 0:
+            prefix_ids.append(int(vision_end_id))
+        prefix_ids.append(fp)  # end_emb
+    else:
+        if has_img:
+            if vision_start_id is not None and vision_start_id >= 0:
+                prefix_ids.append(int(vision_start_id))
+            prefix_ids.extend([int(image_token_id)] * int(n_image_tokens))
+            if vision_end_id is not None and vision_end_id >= 0:
+                prefix_ids.append(int(vision_end_id))
+        if has_fp:
+            prefix_ids.extend([int(forensic_pad_id)] * int(n_forensic_tokens))
 
-    # Khối forensic tokens từ raw_rep_filt
-    if forensic_pad_id is not None and n_forensic_tokens > 0:
-        ids.extend([int(forensic_pad_id)] * int(n_forensic_tokens))
-
-    ids.extend(tokenizer.encode(prompt_text, add_special_tokens=False))
+    suffix_ids: list[int] = []
+    suffix_ids.extend(tokenizer.encode(prompt_text, add_special_tokens=False))
 
     # Kết thúc lượt user & mở lượt assistant
     if style == "qwen":
-        ids.append(_require_special(tokenizer, style, "<|im_end|>"))
-        ids.extend(tokenizer.encode("\n", add_special_tokens=False))
-        ids.append(_require_special(tokenizer, style, "<|im_start|>"))
-        ids.extend(tokenizer.encode("assistant\n", add_special_tokens=False))
+        suffix_ids.append(_require_special(tokenizer, style, "<|im_end|>"))
+        suffix_ids.extend(tokenizer.encode("\n", add_special_tokens=False))
+        suffix_ids.append(_require_special(tokenizer, style, "<|im_start|>"))
+        suffix_ids.extend(tokenizer.encode("assistant\n", add_special_tokens=False))
     elif style == "llama3":
-        ids.append(_require_special(tokenizer, style, "<|eot_id|>"))
-        ids.append(_require_special(tokenizer, style, "<|start_header_id|>"))
-        ids.extend(tokenizer.encode("assistant", add_special_tokens=False))
-        ids.append(_require_special(tokenizer, style, "<|end_header_id|>"))
-        ids.extend(tokenizer.encode("\n\n", add_special_tokens=False))
+        suffix_ids.append(_require_special(tokenizer, style, "<|eot_id|>"))
+        suffix_ids.append(_require_special(tokenizer, style, "<|start_header_id|>"))
+        suffix_ids.extend(tokenizer.encode("assistant", add_special_tokens=False))
+        suffix_ids.append(_require_special(tokenizer, style, "<|end_header_id|>"))
+        suffix_ids.extend(tokenizer.encode("\n\n", add_special_tokens=False))
     elif style == "gemma":
-        ids.append(_require_special(tokenizer, style, "<end_of_turn>"))
-        ids.extend(tokenizer.encode("\n", add_special_tokens=False))
-        ids.append(_require_special(tokenizer, style, "<start_of_turn>"))
-        ids.extend(tokenizer.encode("model\n", add_special_tokens=False))
+        suffix_ids.append(_require_special(tokenizer, style, "<end_of_turn>"))
+        suffix_ids.extend(tokenizer.encode("\n", add_special_tokens=False))
+        suffix_ids.append(_require_special(tokenizer, style, "<start_of_turn>"))
+        suffix_ids.extend(tokenizer.encode("model\n", add_special_tokens=False))
     elif style == "vicuna":
-        ids.extend(tokenizer.encode("\nASSISTANT: ", add_special_tokens=False))
+        suffix_ids.extend(tokenizer.encode("\nASSISTANT: ", add_special_tokens=False))
     else:
-        ids.extend(tokenizer.encode("\nAnswer: ", add_special_tokens=False))
+        suffix_ids.extend(tokenizer.encode("\nAnswer: ", add_special_tokens=False))
 
     if assistant_prefix:
-        ids.extend(tokenizer.encode(assistant_prefix, add_special_tokens=False))
+        suffix_ids.extend(tokenizer.encode(assistant_prefix, add_special_tokens=False))
 
-    prompt_len = len(ids)
+    prompt_len = len(prefix_ids) + len(suffix_ids)
     if target_text is not None:
-        ids.extend(tokenizer.encode(target_text, add_special_tokens=False))
+        suffix_ids.extend(tokenizer.encode(target_text, add_special_tokens=False))
         if style == "qwen":
-            ids.append(_require_special(tokenizer, style, "<|im_end|>"))
+            suffix_ids.append(_require_special(tokenizer, style, "<|im_end|>"))
         elif style == "llama3":
-            ids.append(_require_special(tokenizer, style, "<|eot_id|>"))
+            suffix_ids.append(_require_special(tokenizer, style, "<|eot_id|>"))
         elif style == "gemma":
-            ids.append(_require_special(tokenizer, style, "<end_of_turn>"))
+            suffix_ids.append(_require_special(tokenizer, style, "<end_of_turn>"))
         elif eos_id is not None:
-            ids.append(int(eos_id))
-    return ids, prompt_len
+            suffix_ids.append(int(eos_id))
+    if return_split:
+        return prefix_ids, suffix_ids
+    return prefix_ids + suffix_ids, prompt_len
 
 
 class BaseVLMAdapter(ABC):
@@ -265,6 +310,57 @@ class BaseVLMAdapter(ABC):
         parts = set(name.split("."))
         return bool(parts & set(_VISION_MODULE_NAMES))
 
+    def vision_lora_module_names(self, base_vlm: nn.Module, targets: tuple[str, ...], last_k: int) -> list[str]:
+        """Tên các lớp `nn.Linear` thuộc `last_k` block cuối của vision encoder (bỏ qua merger/deepstack_merger)."""
+        if not self.has_vision or not targets or last_k <= 0:
+            return []
+        block_re = re.compile(r"\.(?:blocks|layers)\.(\d+)\.")
+        excluded = {"merger", "deepstack_merger_list", "multi_modal_projector", "mm_projector"}
+        cands: list[tuple[int, str]] = []
+        for name, mod in base_vlm.named_modules():
+            if not isinstance(mod, nn.Linear) or not self.is_vision_param_name(name):
+                continue
+            parts = set(name.split("."))
+            if parts & excluded:
+                continue
+            leaf = name.split(".")[-1]
+            if leaf not in targets:
+                continue
+            m = block_re.search(name)
+            if m:
+                cands.append((int(m.group(1)), name))
+        if not cands:
+            return []
+        max_idx = max(idx for idx, _ in cands)
+        cutoff = max_idx - int(last_k) + 1
+        return [name for idx, name in cands if idx >= cutoff]
+
+    def set_vision_train_mode(self, vlm: nn.Module, mode: bool, *, has_vision_lora: bool, last_k: int) -> None:
+        """Giữ toàn bộ khối vision đóng băng ở `eval()`; nếu có Vision LoRA chỉ bật `train(mode)` cho `last_k` block cuối."""
+        for vm in self.vision_modules(vlm):
+            vm.eval()
+        if not (has_vision_lora and mode and last_k > 0):
+            return
+        for vm in self.vision_modules(vlm):
+            blocks = getattr(vm, "blocks", None)
+            if blocks is None:
+                enc = getattr(vm, "encoder", None)
+                blocks = getattr(enc, "layers", None) if enc is not None else None
+            if blocks is not None and len(blocks) > 0:
+                n = len(blocks)
+                for b in blocks[max(0, n - int(last_k)):]:
+                    b.train(True)
+
+    def encode_vision_features(self, vlm: nn.Module, vis_kw: dict[str, torch.Tensor]) -> dict | None:
+        return None
+
+    def apply_residual_to_mm_outputs(self, mm_outputs: dict, spatial_tokens: torch.Tensor) -> dict:
+        return mm_outputs
+
+    @contextlib.contextmanager
+    def interleaved_rope_context(self, vlm: nn.Module, forensic_pad_id: int | None):
+        yield
+
     def forbidden_gen_token_ids(self, forensic_pad_id: int | None) -> list[list[int]]:
         """Các token placeholder không bao giờ được phép sinh ra trong `generate()`."""
         bad: list[list[int]] = []
@@ -287,7 +383,7 @@ class BaseVLMAdapter(ABC):
 
 @register_vlm_adapter("qwen_vl")
 class QwenVLAdapter(BaseVLMAdapter):
-    """Họ Qwen3-VL / Qwen3.5 (chuẩn hoá ảnh theo `QWEN_NORM`, mặc định lưới 8x8 token)."""
+    """Họ Qwen3-VL / Qwen3.5 (chuẩn hoá ảnh theo `QWEN_NORM`, mặc định lưới 16x16 @ 512px khi không downsample)."""
 
     def __init__(self, base_vlm: nn.Module, cfg):
         super().__init__(base_vlm, cfg)
@@ -296,8 +392,9 @@ class QwenVLAdapter(BaseVLMAdapter):
         self.merge_size = int(getattr(vcfg, "spatial_merge_size", 2))
         self.temporal_patch = int(getattr(vcfg, "temporal_patch_size", 2))
         step = self.patch_size * self.merge_size
-        # Mặc định lưới 8x8 token (256px với patch 16) để khớp hình học với lưới 8x8 của `ForensicProjector`.
-        self.img_size = int(cfg.vlm_image_size or 8 * step)
+        # Mặc định lưới 16x16 (512px) khi giữ nguyên độ phân giải specialist, hoặc 8x8 (256px) khi downsample.
+        default_mult = 8 if getattr(cfg, "projector_downsample", True) else 16
+        self.img_size = int(cfg.vlm_image_size or default_mult * step)
         model_type = str(getattr(self.base_cfg, "model_type", "")).lower()
         norm = QWEN_NORM.get(model_type)
         if norm is None and (cfg.vlm_image_mean is None or cfg.vlm_image_std is None):
@@ -344,6 +441,128 @@ class QwenVLAdapter(BaseVLMAdapter):
 
     def prepare_sequence_kwargs(self, input_ids: torch.Tensor) -> dict[str, torch.Tensor]:
         return {"mm_token_type_ids": (input_ids == self.image_token_id).to(torch.int32)}
+
+    def encode_vision_features(self, vlm: nn.Module, vis_kw: dict[str, torch.Tensor]) -> dict | None:
+        if "pixel_values" not in vis_kw:
+            return None
+        inner = getattr(unwrap_base(vlm), "model", None)
+        if inner is None or not hasattr(inner, "get_image_features"):
+            return None
+        mm = inner.get_image_features(vis_kw["pixel_values"], vis_kw["image_grid_thw"], return_dict=True)
+        return {"image": mm}
+
+    def apply_residual_to_mm_outputs(self, mm_outputs: dict, spatial_tokens: torch.Tensor) -> dict:
+        mm_img = copy.copy(mm_outputs["image"])
+        po = mm_img.pooler_output
+        if isinstance(po, tuple):
+            new_po = tuple(
+                t + spatial_tokens[i].to(device=t.device, dtype=t.dtype) for i, t in enumerate(po)
+            )
+        else:
+            add = spatial_tokens.reshape(-1, po.shape[-1]) if po.ndim == 2 else spatial_tokens
+            new_po = po + add.to(device=po.device, dtype=po.dtype)
+        mm_img.pooler_output = new_po
+        return {**mm_outputs, "image": mm_img}
+
+    @contextlib.contextmanager
+    def interleaved_rope_context(self, vlm: nn.Module, forensic_pad_id: int | None):
+        """Gán tọa độ 3D M-RoPE khớp không gian `(h, w)` cho cặp xen kẽ `[img(r,c), fp(r,c)]` và tách theo trục `t`."""
+        inner = getattr(unwrap_base(vlm), "model", None)
+        if inner is None or not hasattr(inner, "get_rope_index") or forensic_pad_id is None:
+            yield
+            return
+        orig_get_rope = inner.get_rope_index
+        img_id = self.image_token_id
+        fp_id = int(forensic_pad_id)
+        merge = self.merge_size
+
+        def _interleaved_get_rope(input_ids, mm_token_type_ids=None, image_grid_thw=None,
+                                  video_grid_thw=None, attention_mask=None, **kwargs):
+            if image_grid_thw is None or video_grid_thw is not None:
+                return orig_get_rope(
+                    input_ids, mm_token_type_ids=mm_token_type_ids,
+                    image_grid_thw=image_grid_thw, video_grid_thw=video_grid_thw,
+                    attention_mask=attention_mask, **kwargs,
+                )
+            b_sz, seq_len = input_ids.shape
+            dev = input_ids.device
+            position_ids = torch.zeros((3, b_sz, seq_len), dtype=input_ids.dtype, device=dev)
+            deltas = []
+            img_iter = iter(image_grid_thw)
+
+            for b in range(b_sz):
+                cur_ids = input_ids[b]
+                valid_mask = attention_mask[b].bool() if attention_mask is not None else None
+                if valid_mask is not None:
+                    cur_ids = cur_ids[valid_mask]
+                toks = cur_ids.tolist()
+                n_toks = len(toks)
+                pos_chunks: list[torch.Tensor] = []
+                cur_pos = 0
+                i = 0
+                while i < n_toks:
+                    if toks[i] == img_id:
+                        grid = next(img_iter)
+                        h_g = int(grid[1]) // merge
+                        w_g = int(grid[2]) // merge
+                        n_cells = h_g * w_g
+                        # Kiểm tra xen kẽ [img, fp, img, fp, ...]
+                        if (i + 2 * n_cells <= n_toks
+                                and all(toks[i + 2 * k] == img_id and toks[i + 2 * k + 1] == fp_id
+                                        for k in range(n_cells))):
+                            rr = torch.arange(h_g, device=dev).unsqueeze(1).expand(h_g, w_g).reshape(-1)
+                            cc = torch.arange(w_g, device=dev).unsqueeze(0).expand(h_g, w_g).reshape(-1)
+                            p_img = torch.stack([
+                                torch.full_like(rr, cur_pos),
+                                cur_pos + rr,
+                                cur_pos + cc,
+                            ], dim=0)  # [3, n_cells]
+                            p_fp = torch.stack([
+                                torch.full_like(rr, cur_pos + 1),
+                                cur_pos + rr,
+                                cur_pos + cc,
+                            ], dim=0)  # [3, n_cells]
+                            pair_pos = torch.stack([p_img, p_fp], dim=2).reshape(3, 2 * n_cells)
+                            pos_chunks.append(pair_pos)
+                            cur_pos += max(h_g, w_g)
+                            i += 2 * n_cells
+                        else:
+                            rr = torch.arange(h_g, device=dev).unsqueeze(1).expand(h_g, w_g).reshape(-1)
+                            cc = torch.arange(w_g, device=dev).unsqueeze(0).expand(h_g, w_g).reshape(-1)
+                            p_img = torch.stack([
+                                torch.full_like(rr, cur_pos),
+                                cur_pos + rr,
+                                cur_pos + cc,
+                            ], dim=0)
+                            pos_chunks.append(p_img)
+                            cur_pos += max(h_g, w_g)
+                            i += n_cells
+                    else:
+                        j = i + 1
+                        while j < n_toks and toks[j] != img_id:
+                            j += 1
+                        tlen = j - i
+                        p_txt = torch.arange(cur_pos, cur_pos + tlen, device=dev).view(1, -1).expand(3, -1)
+                        pos_chunks.append(p_txt)
+                        cur_pos += tlen
+                        i = j
+
+                llm_pos = torch.cat(pos_chunks, dim=1) if pos_chunks else torch.zeros((3, 0), dtype=input_ids.dtype, device=dev)
+                if valid_mask is not None:
+                    position_ids[:, b, valid_mask] = llm_pos.to(position_ids.dtype)
+                else:
+                    position_ids[:, b] = llm_pos.to(position_ids.dtype)
+                max_pos = int(llm_pos.max().item()) if llm_pos.numel() else -1
+                deltas.append(max_pos + 1 - n_toks)
+
+            delta_t = torch.tensor(deltas, dtype=torch.long, device=dev).unsqueeze(1)
+            return position_ids, delta_t
+
+        inner.get_rope_index = _interleaved_get_rope
+        try:
+            yield
+        finally:
+            inner.get_rope_index = orig_get_rope
 
 
 @register_vlm_adapter("llava")
