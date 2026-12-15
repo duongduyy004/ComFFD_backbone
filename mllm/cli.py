@@ -72,6 +72,8 @@ def _cmd_smoke(a):
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             t_s1, n_mb_timed = time.perf_counter(), 0
+            if getattr(a, "profile", False):
+                model._s1_prof = {}
         x = torch.rand(cfg.batch_size, 3, 224, 224, device=dev)
         x_vlm = torch.rand(cfg.batch_size, 3, vlm_sz, vlm_sz, device=dev) if vlm_sz is not None else None
         # Micro-batch thường (real/rep có GT vùng: chạy Part-BCE) + micro-batch raw fake (chạy MIL) mỗi bước,
@@ -102,6 +104,16 @@ def _cmd_smoke(a):
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     dt_s1 = (time.perf_counter() - t_s1) / max(1, n_mb_timed)  # giây / micro-batch (không tính bước khởi động)
+    prof = getattr(model, "_s1_prof", None)
+    model._s1_prof = None
+    if prof:
+        nmb = max(1, n_mb_timed)
+        print(f"[smoke] S1 profile (prefix_kv={model._prefix_kv_train_enabled({'image': None})}, s/mb, "
+              f"tổng đo {dt_s1:.3f}):", flush=True)
+        for k, v in sorted(prof.items(), key=lambda kv: -kv[1]):
+            print(f"[smoke]   {k:<22s} {v / nmb:7.3f}  ({100.0 * v / nmb / max(dt_s1, 1e-9):5.1f}%)", flush=True)
+        rest = dt_s1 - sum(prof.values()) / nmb
+        print(f"[smoke]   {'other (opt, loss, ...)':<22s} {rest:7.3f}  ({100.0 * rest / max(dt_s1, 1e-9):5.1f}%)", flush=True)
     peak_s1_mb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 2)) if dev.type == "cuda" else 0.0
 
     # Stage 2b rollout & GRPO trên adapter "explain" (hoặc "det" nếu dual_adapter=False)
@@ -281,6 +293,7 @@ def main(argv=None) -> None:
     p_sm = sub.add_parser("smoke", parents=[common], help="Kiểm tra tải model, VRAM đỉnh và tốc độ (5 bước Stage 1 + 1 rollout GRPO)")
     p_sm.add_argument("--config", required=True)
     p_sm.add_argument("--steps", type=int, default=5)
+    p_sm.add_argument("--profile", action="store_true", help="in thời gian từng đoạn Stage 1 (có synchronize, chậm hơn chút)")
     p_sm.add_argument("--set", action="append", default=[])
     p_sm.set_defaults(fn=_cmd_smoke)
 

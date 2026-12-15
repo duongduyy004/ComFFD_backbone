@@ -1979,3 +1979,30 @@ def test_prefix_kv_train_frozen_vlm_phase_and_fallbacks(tiny, tmp_path):
 
     m35, _, _ = _make_tiny_mllm(tiny, tmp_path / "q35", model_type="qwen3_5")
     assert not m35._prefix_kv_train_enabled({"image": None})
+
+
+def test_s1_section_profiler_records_sections(tiny, tmp_path):
+    """`_s1_prof` (smoke --profile) ghi đủ các đoạn ở cả hai đường; mặc định None không ghi gì."""
+    import dataclasses
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(41)
+    model, _, _ = _make_tiny_mllm(tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+                                  vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1)
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["eyes"]}))
+    a = (torch.rand(2, 3, 224, 224), torch.tensor([0.0, 1.0]), torch.tensor([0, 1]), torch.zeros(2, 4),
+         torch.tensor([True, False]), w_pos, w_neg)
+    model.set_active_adapter("det")
+    model.train()
+    assert getattr(model, "_s1_prof", None) is None
+    for flag in (True, False):
+        model.cfg = dataclasses.replace(model.cfg, s1_prefix_kv_train=flag)
+        model._s1_prof = {}
+        model.backward_direct_parts_detached(*a, is_rep=torch.tensor([False, False]), w_real=w_real,
+                                             x_vlm=torch.rand(2, 3, 512, 512))
+        keys = set(model._s1_prof)
+        base = {"specialist_proj_fwd", "vision_fwd", "llm_query_fwd", "llm_query_bwd", "vision_proj_bwd"}
+        assert base <= keys
+        assert ({"llm_prefix_fwd", "llm_prefix_bwd"} <= keys) == flag
+    model._s1_prof = None

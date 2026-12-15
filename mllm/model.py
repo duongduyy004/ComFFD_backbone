@@ -711,6 +711,25 @@ class CompFFDMLLM(nn.Module):
             "probs": probs,
         }
 
+    @contextlib.contextmanager
+    def _s1_section(self, name: str):
+        """Đo thời gian (giây, có synchronize) của 1 đoạn Stage 1 khi `self._s1_prof` là dict (smoke --profile);
+        mặc định None -> không làm gì."""
+        prof = getattr(self, "_s1_prof", None)
+        if prof is None:
+            yield
+            return
+        import time
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        try:
+            yield
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            prof[name] = prof.get(name, 0.0) + time.perf_counter() - t0
+
     def _prefix_kv_train_enabled(self, mm_leaf) -> bool:
         """Bật prefix KV-cache khi train chỉ với `qwen3_vl` (full attention, đã kiểm exact ở nhánh eval),
         có `mm_encoder_outputs`, không bật grad checkpointing (HF ép `use_cache=False` khi checkpointing)."""
@@ -749,9 +768,11 @@ class CompFFDMLLM(nn.Module):
         dev = x_rgb.device
         cfg = self.cfg
         b = x_rgb.shape[0]
-        h_spec_orig = self.compute_forensic_tokens(x_rgb)
-        vis_kw = self.adapter.prepare_vision_inputs(x_vlm if x_vlm is not None else x_rgb)
-        mm_orig = self.adapter.encode_vision_features(self.vlm, vis_kw)
+        with self._s1_section("specialist_proj_fwd"):
+            h_spec_orig = self.compute_forensic_tokens(x_rgb)
+        with self._s1_section("vision_fwd"):
+            vis_kw = self.adapter.prepare_vision_inputs(x_vlm if x_vlm is not None else x_rgb)
+            mm_orig = self.adapter.encode_vision_features(self.vlm, vis_kw)
 
         leaf_sources: list[torch.Tensor] = []
         leaf_clones: list[torch.Tensor] = []
@@ -851,7 +872,7 @@ class CompFFDMLLM(nn.Module):
                 _, spatial_n = ForensicProjector.split_tokens(h_leaf)
                 mm_pre = self.adapter.apply_residual_to_mm_outputs(mm_leaf, spatial_n)
             extra_pre = {k: v for k, v in vis_kw.items() if k != "pixel_values"}
-            with self._fusion_context(h_leaf, use_residual_visual_hook=False):
+            with self._s1_section("llm_prefix_fwd"), self._fusion_context(h_leaf, use_residual_visual_hook=False):
                 pre_out = self.vlm(**pre_kw, **extra_pre, mm_encoder_outputs=mm_pre, use_cache=True, logits_to_keep=1)
             pre_cache = pre_out.past_key_values
             rope_deltas = unwrap_base(self.vlm).model.rope_deltas.clone().to(dev).view(-1)
@@ -890,6 +911,10 @@ class CompFFDMLLM(nn.Module):
             return last[:, self.yes_id] - last[:, self.no_id], last
 
         def _run_query(prompt_txt: str, idx_list: list[int] | None = None):
+            with self._s1_section("llm_query_fwd"):
+                return _run_query_inner(prompt_txt, idx_list)
+
+        def _run_query_inner(prompt_txt: str, idx_list: list[int] | None = None):
             if use_prefix_kv:
                 return _run_query_prefix(prompt_txt, idx_list)
             if idx_list is None:
@@ -912,7 +937,8 @@ class CompFFDMLLM(nn.Module):
         loss_g = bce_g + float(cfg.s1_vocab_ce_weight) * ce_vocab
         if not torch.isfinite(loss_g):
             raise FloatingPointError("Stage 1 Global loss không hữu hạn")
-        (loss_g * float(loss_scale)).backward()
+        with self._s1_section("llm_query_bwd"):
+            (loss_g * float(loss_scale)).backward()
         bce_val = float(bce_g.detach().item())
         loss_total_val = float(loss_g.detach().item())
         del z_g, last_g, bce_g, ce_vocab, loss_g
@@ -948,7 +974,8 @@ class CompFFDMLLM(nn.Module):
                     if not torch.isfinite(bce_i):
                         raise FloatingPointError(f"Stage 1 Part loss ({reg}) không hữu hạn")
                     loss_p_i = (float(cfg.s1_part_loss_weight) / len(VALID_REGIONS)) * bce_i
-                    (loss_p_i * float(loss_scale)).backward()
+                    with self._s1_section("llm_query_bwd"):
+                        (loss_p_i * float(loss_scale)).backward()
                     part_norm_val += float(bce_i.detach().item()) / len(VALID_REGIONS)
                     part_sum_raw += float(bce_sum_i.detach().item()) / len(VALID_REGIONS)
                 del z_p
@@ -974,7 +1001,8 @@ class CompFFDMLLM(nn.Module):
                     bce_m = bce_sum_m / denom_rf
                     if not torch.isfinite(bce_m):
                         raise FloatingPointError("Stage 1 MIL max-part loss không hữu hạn")
-                    (bce_m * float(cfg.s1_mil_loss_weight) * float(loss_scale)).backward()
+                    with self._s1_section("llm_query_bwd"):
+                        (bce_m * float(cfg.s1_mil_loss_weight) * float(loss_scale)).backward()
                     mil_norm_val += float(bce_m.detach().item())
                     mil_sum_raw += float(bce_sum_m.detach().item())
                     del z_m
@@ -987,7 +1015,8 @@ class CompFFDMLLM(nn.Module):
             kv_leaf_flat = [t for pair in kv_leaf for t in pair if t.requires_grad]
             kv_pairs = [(s, l.grad) for s, l in zip(kv_src, kv_leaf_flat) if l.grad is not None]
             if kv_pairs:
-                torch.autograd.backward([p[0] for p in kv_pairs], [p[1] for p in kv_pairs])
+                with self._s1_section("llm_prefix_bwd"):
+                    torch.autograd.backward([p[0] for p in kv_pairs], [p[1] for p in kv_pairs])
             del kv_pairs, kv_leaf_flat
         kv_src.clear()
         kv_leaf.clear()
@@ -995,7 +1024,8 @@ class CompFFDMLLM(nn.Module):
         # Đẩy gradient tích lũy ở detached leaves ngược về ForensicProjector & Vision LoRA
         grad_pairs =[(src, cln.grad) for src, cln in zip(leaf_sources, leaf_clones) if cln.grad is not None]
         if grad_pairs:
-            torch.autograd.backward([p[0] for p in grad_pairs], [p[1] for p in grad_pairs])
+            with self._s1_section("vision_proj_bwd"):
+                torch.autograd.backward([p[0] for p in grad_pairs], [p[1] for p in grad_pairs])
 
         return {
             "loss": loss_total_val,
