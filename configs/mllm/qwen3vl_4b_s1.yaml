@@ -52,7 +52,8 @@ use_part_probing: true # PA-O1: 1 global + 4 part queries (eyes, nose, mouth, sk
 s1_part_loss_weight: 0.5
 s1_mil_loss_weight: 0.2
 s1_prefix_kv_train: true # prefill prefix 1 lần, K/V leaves: 1.19 s/mb, 14.1 GB (cách cũ ~16.2 GB, tràn VRAM)
-s1_query_batch: 1 # smoke 16/12: q=2/3/5 vượt ngưỡng ~14.3 GB -> Windows tràn sang RAM, chậm hơn
+s1_query_batch: 2 # smoke 16/12: q=2/3/5 vượt ngưỡng ~14.3 GB -> Windows tràn sang RAM, chậm hơn
+s1_compile: true # torch.compile tầng decoder (inductor, cần triton-windows): smoke 16/12 0.70 s/mb, 13.6 GB; compile ~4 phút lần đầu
 s1_part_weight_clip: [0.25, 4.0]
 s1_format_warmup_steps: 0 # bỏ Pha 1b text khỏi Stage 1
 dual_adapter: true # PA-E1: "det" đóng băng sau Stage 1; "explain" dùng cho Stage 2
