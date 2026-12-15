@@ -65,8 +65,13 @@ def _cmd_smoke(a):
     w_pos, w_neg = w_pos.to(dev), w_neg.to(dev)
 
     model.train()
-    t_s1 = time.perf_counter()
-    for _ in range(int(a.steps)):
+    n_steps = int(a.steps)
+    t_s1, n_mb_timed = time.perf_counter(), 0
+    for step_i in range(n_steps):
+        if step_i == 1:  # bỏ bước đầu (khởi tạo CUDA/autotune) khỏi phép đo khi có >= 2 bước
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            t_s1, n_mb_timed = time.perf_counter(), 0
         x = torch.rand(cfg.batch_size, 3, 224, 224, device=dev)
         x_vlm = torch.rand(cfg.batch_size, 3, vlm_sz, vlm_sz, device=dev) if vlm_sz is not None else None
         # Micro-batch thường (real/rep có GT vùng: chạy Part-BCE) + micro-batch raw fake (chạy MIL) mỗi bước,
@@ -92,8 +97,11 @@ def _cmd_smoke(a):
                     x, y_soft, y_hard, part_t, has_pgt, w_pos, w_neg,
                     is_rep=is_rep, w_real=w_real, x_vlm=x_vlm, loss_scale=scale,
                 )
+            n_mb_timed += 1
         opt.step()
-    dt_s1 = (time.perf_counter() - t_s1) / max(1, int(a.steps))
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    dt_s1 = (time.perf_counter() - t_s1) / max(1, n_mb_timed)  # giây / micro-batch (không tính bước khởi động)
     peak_s1_mb = (torch.cuda.max_memory_allocated(dev) / (1024 ** 2)) if dev.type == "cuda" else 0.0
 
     # Stage 2b rollout & GRPO trên adapter "explain" (hoặc "det" nếu dual_adapter=False)
