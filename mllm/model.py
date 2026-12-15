@@ -929,72 +929,142 @@ class CompFFDMLLM(nn.Module):
             last = out.logits[:, -1, :].float()
             return last[:, self.yes_id] - last[:, self.no_id], last
 
-        # 1) Global query
-        z_g, last_g = _run_query(DIRECT_PROMPT)
-        bce_g = F.binary_cross_entropy_with_logits(z_g, y_soft)
-        vocab_tgt = torch.where(y_hard == 1, self.yes_id, self.no_id)
-        ce_vocab = F.cross_entropy(last_g, vocab_tgt)
-        loss_g = bce_g + float(cfg.s1_vocab_ce_weight) * ce_vocab
-        if not torch.isfinite(loss_g):
-            raise FloatingPointError("Stage 1 Global loss không hữu hạn")
-        with self._s1_section("llm_query_bwd"):
-            (loss_g * float(loss_scale)).backward()
-        bce_val = float(bce_g.detach().item())
-        loss_total_val = float(loss_g.detach().item())
-        del z_g, last_g, bce_g, ce_vocab, loss_g
+        # Gộp nhiều truy vấn đuôi vào 1 lượt forward/backward (chiều batch, left-pad) khi dùng prefix KV: truy vấn
+        # đuôi ~46 token bị chặn bởi chi phí cố định mỗi lượt gọi (Python HF/PEFT + launch kernel), không phải FLOPs.
+        def _run_queries_prefix(prompts: list[str]):
+            sufs = [
+                self._encode_prompt(p, assistant_prefix=self.cfg.vlm_direct_prefix, return_split=True)[1]
+                for p in prompts
+            ]
+            nq = len(sufs)
+            if nq == 1:
+                return [_run_query_prefix(prompts[0])]
+            l_max = max(len(sf) for sf in sufs)
+            n = nq * b
+            pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+            ids = torch.full((n, l_max), int(pad_id), dtype=torch.long, device=dev)
+            attn = torch.zeros((n, l_pre + l_max), dtype=torch.long, device=dev)
+            attn[:, :l_pre] = 1
+            pos1 = torch.full((n, l_max), l_pre, dtype=torch.long, device=dev)
+            for qi, sf in enumerate(sufs):
+                ls = len(sf)
+                r0, r1 = qi * b, (qi + 1) * b
+                ids[r0:r1, l_max - ls:] = torch.tensor(sf, dtype=torch.long, device=dev)
+                attn[r0:r1, l_pre + l_max - ls:] = 1
+                pos1[r0:r1, l_max - ls:] = torch.arange(l_pre, l_pre + ls, dtype=torch.long, device=dev)
+            pos = pos1.unsqueeze(0).expand(3, n, l_max) + rope_deltas.repeat(nq).view(1, n, 1)
+            kv = [(k.repeat(nq, 1, 1, 1), v.repeat(nq, 1, 1, 1)) for k, v in kv_leaf]
+            out = self.vlm(
+                input_ids=ids, attention_mask=attn, position_ids=pos,
+                past_key_values=DynamicCache(ddp_cache_data=kv), use_cache=True, logits_to_keep=1,
+            )
+            last = out.logits[:, -1, :].float()
+            z = last[:, self.yes_id] - last[:, self.no_id]
+            return [(z[qi * b:(qi + 1) * b], last[qi * b:(qi + 1) * b]) for qi in range(nq)]
 
+        queries: list[tuple[str, str]] = [("global", DIRECT_PROMPT)]
+        if cfg.use_part_probing:
+            queries += [(r, PART_PROMPTS[r]) for r in VALID_REGIONS]
+        q_batch = max(1, min(int(getattr(cfg, "s1_query_batch", 1)), len(queries))) if use_prefix_kv else 1
+        chunks = [queries[i:i + q_batch] for i in range(0, len(queries), q_batch)]
+
+        vocab_tgt = torch.where(y_hard == 1, self.yes_id, self.no_id)
+        bce_val = 0.0
+        loss_total_val = 0.0
         part_bce_val = 0.0   # BCE trung bình thật (log)
         mil_bce_val = 0.0
         part_norm_val = 0.0  # giá trị đã chuẩn hóa (dùng cho backward)
         mil_norm_val = 0.0
         n_part_log = 0
         n_mil_log = 0
+        part_sum_raw = 0.0
+        mil_sum_raw = 0.0
+        part_logits_det: dict[str, torch.Tensor] = {}
         if cfg.use_part_probing:
             has_gt = has_part_gt.bool()
             raw_fake = (~has_gt) & (y_hard == 1)
             n_gt = int(has_gt.sum().item())
-            part_logits_det: list[torch.Tensor] = []
             is_rep_gt = is_rep[has_gt].bool() if is_rep is not None else (part_targets[has_gt].max(dim=1).values > 0.5)
             # Mẫu số cố định = kỳ vọng số mẫu có GT vùng (real + rep = 3/4 batch). Không kẹp >= 1: với batch_size=1
             # (mọi config Stage 1) kẹp làm part loss yếu đi 25% so với trọng số thiết kế.
             denom_gt = max(float(part_frac), 1e-6) * float(b)
             n_part_log = n_gt
-            part_sum_raw = 0.0
+            # Chuẩn hóa theo kỳ vọng số mẫu raw fake trong macro-batch (`mil_frac` * batch) để bất biến với batch_size
+            denom_rf = max(float(mil_frac), 1e-6) * float(b)
+            mil_on = bool(raw_fake.any()) and cfg.s1_mil_loss_weight > 0.0
+        else:
+            mil_on = False
+        mil_done = False
 
-            for i, reg in enumerate(VALID_REGIONS):
-                z_p, _ = _run_query(PART_PROMPTS[reg])
-                part_logits_det.append(z_p.detach())
+        for chunk in chunks:
+            with self._s1_section("llm_query_fwd"):
+                if use_prefix_kv:
+                    outs = _run_queries_prefix([pt for _, pt in chunk])
+                else:
+                    outs = [_run_query_inner(pt) for _, pt in chunk]
+            loss_terms: list[torch.Tensor] = []
+            z_live: dict[str, torch.Tensor] = {}
+            for (key, _), (z_q, last_q) in zip(chunk, outs):
+                if key == "global":
+                    bce_g = F.binary_cross_entropy_with_logits(z_q, y_soft)
+                    ce_vocab = F.cross_entropy(last_q, vocab_tgt)
+                    loss_g = bce_g + float(cfg.s1_vocab_ce_weight) * ce_vocab
+                    if not torch.isfinite(loss_g):
+                        raise FloatingPointError("Stage 1 Global loss không hữu hạn")
+                    loss_terms.append(loss_g)
+                    bce_val = float(bce_g.detach().item())
+                    loss_total_val += float(loss_g.detach().item())
+                    continue
+                i = VALID_REGIONS.index(key)
+                part_logits_det[key] = z_q.detach()
+                z_live[key] = z_q
                 if n_gt > 0 and cfg.s1_part_loss_weight > 0.0:
-                    z_gt = z_p[has_gt]
+                    z_gt = z_q[has_gt]
                     t_gt = part_targets[has_gt, i]
                     w_rep_i = torch.where(t_gt > 0.5, w_part_pos[i], w_part_neg[i])
                     w_i = torch.where(is_rep_gt, w_rep_i, torch.full_like(t_gt, float(w_real)))
                     bce_sum_i = F.binary_cross_entropy_with_logits(z_gt, t_gt, weight=w_i, reduction="sum")
                     bce_i = bce_sum_i / denom_gt
                     if not torch.isfinite(bce_i):
-                        raise FloatingPointError(f"Stage 1 Part loss ({reg}) không hữu hạn")
-                    loss_p_i = (float(cfg.s1_part_loss_weight) / len(VALID_REGIONS)) * bce_i
-                    with self._s1_section("llm_query_bwd"):
-                        (loss_p_i * float(loss_scale)).backward()
+                        raise FloatingPointError(f"Stage 1 Part loss ({key}) không hữu hạn")
+                    loss_terms.append((float(cfg.s1_part_loss_weight) / len(VALID_REGIONS)) * bce_i)
                     part_norm_val += float(bce_i.detach().item()) / len(VALID_REGIONS)
                     part_sum_raw += float(bce_sum_i.detach().item()) / len(VALID_REGIONS)
-                del z_p
+            # MIL max-part gộp ngay vào lượt này khi đủ 4 part (logit max-part chính là logit part đã có)
+            if mil_on and len(z_live) == len(VALID_REGIONS):
+                z_rf = torch.stack([z_live[r] for r in VALID_REGIONS], dim=1)[raw_fake]
+                z_max = z_rf.gather(1, z_rf.detach().argmax(dim=1, keepdim=True)).squeeze(1)
+                bce_sum_m = F.binary_cross_entropy_with_logits(z_max, torch.ones_like(z_max), reduction="sum")
+                bce_m = bce_sum_m / denom_rf
+                if not torch.isfinite(bce_m):
+                    raise FloatingPointError("Stage 1 MIL max-part loss không hữu hạn")
+                loss_terms.append(float(cfg.s1_mil_loss_weight) * bce_m)
+                mil_norm_val += float(bce_m.detach().item())
+                mil_sum_raw += float(bce_sum_m.detach().item())
+                n_mil_log = int(z_max.shape[0])
+                mil_done = True
+            if loss_terms:
+                loss_chunk = loss_terms[0]
+                for t in loss_terms[1:]:
+                    loss_chunk = loss_chunk + t
+                if loss_chunk.requires_grad:
+                    with self._s1_section("llm_query_bwd"):
+                        (loss_chunk * float(loss_scale)).backward()
+            del outs, loss_terms, z_live
 
+        if cfg.use_part_probing:
             if n_gt > 0:
                 part_bce_val = part_sum_raw / n_gt
             loss_total_val += float(cfg.s1_part_loss_weight) * part_bce_val
 
-            if raw_fake.any() and cfg.s1_mil_loss_weight > 0.0:
-                z_mat = torch.stack(part_logits_det, dim=1)  # [B, 4]
+            if mil_on and not mil_done:
+                z_mat = torch.stack([part_logits_det[r] for r in VALID_REGIONS], dim=1)  # [B, 4]
                 rf_idx = raw_fake.nonzero(as_tuple=False).flatten().tolist()
                 k_star = z_mat[rf_idx].argmax(dim=1).tolist()
                 by_k: dict[int, list[int]] = {}
                 for row_i, kv in zip(rf_idx, k_star):
                     by_k.setdefault(int(kv), []).append(int(row_i))
-                # Chuẩn hóa theo kỳ vọng số mẫu raw fake trong macro-batch (`mil_frac` * batch) để bất biến với batch_size
-                denom_rf = max(float(mil_frac), 1e-6) * float(b)
                 n_mil_log = len(rf_idx)
-                mil_sum_raw = 0.0
                 for kv, rows in by_k.items():
                     z_m, _ = _run_query(PART_PROMPTS[VALID_REGIONS[kv]], idx_list=rows)
                     bce_sum_m = F.binary_cross_entropy_with_logits(z_m, torch.ones_like(z_m), reduction="sum")
@@ -1006,6 +1076,7 @@ class CompFFDMLLM(nn.Module):
                     mil_norm_val += float(bce_m.detach().item())
                     mil_sum_raw += float(bce_sum_m.detach().item())
                     del z_m
+            if mil_on:
                 mil_bce_val = mil_sum_raw / n_mil_log
                 loss_total_val += float(cfg.s1_mil_loss_weight) * mil_bce_val
 

@@ -2006,3 +2006,77 @@ def test_s1_section_profiler_records_sections(tiny, tmp_path):
         assert base <= keys
         assert ({"llm_prefix_fwd", "llm_prefix_bwd"} <= keys) == flag
     model._s1_prof = None
+
+
+@pytest.mark.parametrize("q_batch", [1, 2, 3, 5])
+@pytest.mark.parametrize("bs_case", ["mix3", "rawfake1", "real2"])
+def test_prefix_kv_query_batch_matches_old_grads(tiny, tmp_path, q_batch, bs_case):
+    """`s1_query_batch` gộp truy vấn đuôi (left-pad, MIL gộp khi đủ 4 part) cho gradient & log trùng đường cũ,
+    và số lượt gọi VLM giảm đúng: 1 prefill + ceil(5 / q) (+ MIL riêng khi 4 part không cùng lượt)."""
+    import dataclasses
+    import math
+    import pandas as pd
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(43)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1,
+    )
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.05)
+    cases = {
+        "mix3": ([0.0, 0.9, 1.0], [0, 1, 1], [[0, 0, 0, 0], [0.9, 0, 0.9, 0], [0, 0, 0, 0]],
+                 [True, True, False], [False, True, False]),
+        "rawfake1": ([1.0], [1], [[0, 0, 0, 0]], [False], [False]),
+        "real2": ([0.0, 0.0], [0, 0], [[0, 0, 0, 0], [0, 0, 0, 0]], [True, True], [False, False]),
+    }
+    ys, yh, pt, hg, ir = cases[bs_case]
+    b = len(ys)
+    x, xv = torch.rand(b, 3, 224, 224), torch.rand(b, 3, 512, 512)
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["mouth+skin"]}))
+    a = (x, torch.tensor(ys), torch.tensor(yh, dtype=torch.long), torch.tensor(pt, dtype=torch.float32),
+         torch.tensor(hg), w_pos, w_neg)
+
+    n_calls = [0]
+    orig_forward = model.vlm.forward
+
+    def spy(*aa, **kw):
+        n_calls[0] += 1
+        return orig_forward(*aa, **kw)
+
+    model.vlm.forward = spy
+
+    def run(flag: bool, qb: int):
+        model.cfg = dataclasses.replace(model.cfg, s1_prefix_kv_train=flag, s1_query_batch=qb)
+        model.set_active_adapter("det")
+        model.train()
+        model.zero_grad(set_to_none=True)
+        n_calls[0] = 0
+        res = model.backward_direct_parts_detached(*a, is_rep=torch.tensor(ir), w_real=w_real, x_vlm=xv, loss_scale=0.7)
+        g = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+        return res, g, n_calls[0]
+
+    res_old, g_old, _ = run(False, 1)
+    res_new, g_new, calls = run(True, q_batch)
+
+    has_mil = any(h is False and y == 1 for h, y in zip(hg, yh))
+    parts_same_chunk = (q_batch == 5)
+    expect = 1 + math.ceil(5 / q_batch) + (1 if has_mil and not parts_same_chunk else 0)
+    assert calls == expect, (calls, expect)
+    for k in ("loss", "direct_bce", "part_bce", "mil_bce", "part_bce_norm", "mil_bce_norm", "n_part", "n_mil"):
+        assert res_new[k] == pytest.approx(res_old[k], abs=1e-5), k
+    assert set(g_new) == set(g_old)
+    for k in g_old:
+        assert torch.allclose(g_new[k], g_old[k], atol=1e-5, rtol=1e-4), (k, (g_new[k] - g_old[k]).abs().max().item())
+
+
+def test_s1_query_batch_config_validation(tmp_path):
+    from mllm.config import load_mllm_config
+
+    base = Path(__file__).resolve().parents[1] / "configs" / "mllm" / "qwen3vl_4b_s1.yaml"
+    assert load_mllm_config(base, {"s1_query_batch": 5}).s1_query_batch == 5
+    with pytest.raises(ValueError):
+        load_mllm_config(base, {"s1_query_batch": 0})
