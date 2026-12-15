@@ -2110,3 +2110,63 @@ def test_defer_sync_returns_tensors_and_flags_nonfinite(tiny, tmp_path):
     assert not bool(model.backward_direct_parts_detached(*bad, defer_sync=True, **kw)["finite"])
     with pytest.raises(FloatingPointError):
         model.backward_direct_parts_detached(*bad, **kw)
+
+
+@pytest.mark.parametrize("q_batch", [1, 5])
+def test_s1_compile_decoder_layers_matches_eager_grads(tiny, tmp_path, q_batch):
+    """`s1_compile=True` (dynamo, backend `aot_eager` trên CPU) cho gradient & log trùng eager; chỉ bật trong bước
+    train Stage 1 (sau đó tầng decoder trở về eager)."""
+    import dataclasses
+    import pandas as pd
+    import torch._dynamo
+    from torch._dynamo.utils import counters
+    from mllm.data import compute_intra_rep_part_weights
+
+    torch.manual_seed(53)
+    model, _, _ = _make_tiny_mllm(
+        tiny, tmp_path, model_type="qwen3_vl", fusion_mode="interleave",
+        vision_lora_targets=("qkv", "proj"), vision_lora_last_k=1,
+    )
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.05)
+    w_pos, w_neg, w_real = compute_intra_rep_part_weights(pd.DataFrame({"source": ["rep"], "regions": ["mouth+skin"]}))
+    batches = [  # 2 micro-batch: có GT vùng, rồi raw fake (MIL)
+        (torch.tensor([0.0, 0.9]), torch.tensor([0, 1]), torch.tensor([[0, 0, 0, 0], [0.9, 0, 0.9, 0.0]]),
+         torch.tensor([True, True]), torch.tensor([False, True])),
+        (torch.tensor([1.0, 1.0]), torch.tensor([1, 1]), torch.zeros(2, 4),
+         torch.tensor([False, False]), torch.tensor([False, False])),
+    ]
+    x, xv = torch.rand(2, 3, 224, 224), torch.rand(2, 3, 512, 512)
+
+    def run(compile_on: bool):
+        model.cfg = dataclasses.replace(model.cfg, s1_query_batch=q_batch, s1_compile=compile_on,
+                                        s1_compile_backend="aot_eager")
+        model.set_active_adapter("det")
+        model.train()
+        model.zero_grad(set_to_none=True)
+        logs = []
+        for ys, yh, pt, hg, ir in batches:
+            r = model.backward_direct_parts_detached(x, ys, yh, pt.float(), hg, w_pos, w_neg, is_rep=ir,
+                                                     w_real=w_real, x_vlm=xv, host_has_part_gt=hg, host_y_hard=yh)
+            logs.append(r)
+        g = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+        return logs, g
+
+    torch._dynamo.reset()
+    counters.clear()
+    logs_e, g_e = run(False)
+    logs_c, g_c = run(True)
+    print(f"\n[compile q={q_batch}] graph_breaks={sum(counters['graph_break'].values())} "
+          f"unique_graphs={counters['stats'].get('unique_graphs', 0)} "
+          f"breaks={dict(list(counters['graph_break'].items())[:5])}")
+    for le, lc in zip(logs_e, logs_c):
+        for k in ("loss", "direct_bce", "part_bce", "mil_bce"):
+            assert lc[k] == pytest.approx(le[k], abs=1e-5), k
+    assert set(g_c) == set(g_e)
+    for k in g_e:
+        assert torch.allclose(g_c[k], g_e[k], atol=1e-5, rtol=1e-4), (k, (g_c[k] - g_e[k]).abs().max().item())
+    # Ra khỏi bước train: các tầng decoder trở về eager
+    assert all(layer._compiled_call_impl is None for layer in model._llm_decoder_layers())
+    torch._dynamo.reset()

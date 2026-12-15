@@ -772,6 +772,44 @@ class CompFFDMLLM(nn.Module):
         pre_kw, deltas = cache[key]
         return dict(pre_kw), deltas
 
+    def _llm_decoder_layers(self) -> list[nn.Module]:
+        return [m for n, m in self.vlm.named_modules()
+                if _DECODER_LAYER_RE.search(n) and not set(n.split(".")) & set(_VISION_PARTS)]
+
+    @contextlib.contextmanager
+    def _s1_compiled(self):
+        """Bật `torch.compile` cho từng tầng decoder LLM trong phạm vi bước train Stage 1 (`cfg.s1_compile`).
+        Bản compile tạo 1 lần rồi gắn/gỡ qua `_compiled_call_impl`: eval / generate (KV tăng dần) vẫn chạy eager."""
+        if not bool(getattr(self.cfg, "s1_compile", False)):
+            yield
+            return
+        pairs = self.__dict__.get("_s1_compiled_pairs")
+        if pairs is None:
+            import torch._dynamo.config as dcfg
+
+            layers = self._llm_decoder_layers()
+            # Mỗi tầng chuyên biệt hóa theo `layer_idx` + vài hình dạng (prefix, đuôi, MIL) -> nâng giới hạn recompile
+            need = 16 * max(1, len(layers))
+            if hasattr(dcfg, "recompile_limit"):
+                dcfg.recompile_limit = max(int(dcfg.recompile_limit), need)
+            elif hasattr(dcfg, "cache_size_limit"):
+                dcfg.cache_size_limit = max(int(dcfg.cache_size_limit), need)
+            if hasattr(dcfg, "accumulated_recompile_limit"):
+                dcfg.accumulated_recompile_limit = max(int(dcfg.accumulated_recompile_limit), 4 * need)
+            kw: dict = {"backend": self.cfg.s1_compile_backend}
+            if self.cfg.s1_compile_mode and self.cfg.s1_compile_backend == "inductor":
+                kw["mode"] = self.cfg.s1_compile_mode
+            pairs = [(layer, torch.compile(layer._call_impl, **kw)) for layer in layers]
+            self.__dict__["_s1_compiled_pairs"] = pairs
+        prev = [layer._compiled_call_impl for layer, _ in pairs]
+        for layer, fn in pairs:
+            layer._compiled_call_impl = fn
+        try:
+            yield
+        finally:
+            for (layer, _), old in zip(pairs, prev):
+                layer._compiled_call_impl = old
+
     def _prefix_kv_train_enabled(self, mm_leaf) -> bool:
         """Bật prefix KV-cache khi train chỉ với `qwen3_vl` (full attention, đã kiểm exact ở nhánh eval),
         có `mm_encoder_outputs`, không bật grad checkpointing (HF ép `use_cache=False` khi checkpointing)."""
@@ -782,7 +820,12 @@ class CompFFDMLLM(nn.Module):
         mtype = str(getattr(unwrap_base(self.vlm).config, "model_type", "")).lower()
         return self.adapter.family == "qwen_vl" and mtype in ("qwen3_vl", "qwen3_vl_moe")
 
-    def backward_direct_parts_detached(
+    def backward_direct_parts_detached(self, *args, **kwargs) -> dict:
+        """Xem `_backward_direct_parts_detached_impl`; bọc thêm `torch.compile` các tầng decoder khi `s1_compile`."""
+        with self._s1_compiled():
+            return self._backward_direct_parts_detached_impl(*args, **kwargs)
+
+    def _backward_direct_parts_detached_impl(
         self,
         x_rgb: torch.Tensor,
         y_soft: torch.Tensor,

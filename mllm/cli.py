@@ -67,10 +67,12 @@ def _cmd_smoke(a):
     model.train()
     n_steps = int(a.steps)
     t_s1, n_mb_timed = time.perf_counter(), 0
+    t_first = 0.0
     for step_i in range(n_steps):
         if step_i == 1:  # bỏ bước đầu (khởi tạo CUDA/autotune) khỏi phép đo khi có >= 2 bước
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
+            t_first = time.perf_counter() - t_s1
             t_s1, n_mb_timed = time.perf_counter(), 0
             if getattr(a, "profile", False):
                 model._s1_prof = {}
@@ -106,6 +108,16 @@ def _cmd_smoke(a):
     dt_s1 = (time.perf_counter() - t_s1) / max(1, n_mb_timed)  # giây / micro-batch (không tính bước khởi động)
     prof = getattr(model, "_s1_prof", None)
     model._s1_prof = None
+    if cfg.s1_compile:
+        from torch._dynamo.utils import counters as _dc
+        print(
+            f"[smoke] s1_compile backend={cfg.s1_compile_backend} mode={cfg.s1_compile_mode} | "
+            f"unique_graphs={_dc['stats'].get('unique_graphs', 0)} | "
+            f"graph_breaks={sum(_dc['graph_break'].values())} | bước đầu (gồm compile) {t_first:.1f}s",
+            flush=True,
+        )
+        for reason, cnt in list(_dc["graph_break"].items())[:5]:
+            print(f"[smoke]   graph_break x{cnt}: {str(reason)[:160]}", flush=True)
     if prof:
         nmb = max(1, n_mb_timed)
         print(f"[smoke] S1 profile (prefix_kv={model._prefix_kv_train_enabled({'image': None})}, s/mb, "

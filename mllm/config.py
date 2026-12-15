@@ -30,7 +30,7 @@ _TUPLE_FIELDS = (
 )
 _HASH_SKIP = ("data_root", "specialist_run", "ckpt_root", "init_from", "num_workers",
               "grad_checkpointing", "run_name", "eval_batch_size", "rationale_batch_size",
-              "s1_prefix_kv_train", "s1_query_batch")
+              "s1_prefix_kv_train", "s1_query_batch", "s1_compile", "s1_compile_backend", "s1_compile_mode")
 GRPO_MODES = ("counterfactual", "outcome_only")
 WARMUP_TEMPLATES = ("diverse", "legacy")
 VLM_FAMILIES = ("auto", "qwen_vl", "llava", "gemma3", "causal_lm")
@@ -105,6 +105,9 @@ class MLLMConfig:
     s1_mil_loss_weight: float = 0.2
     s1_prefix_kv_train: bool = True   # train part-probing: prefill prefix 1 lần, K/V tách leaf (gradient trùng khi lora_dropout=0, cùng kỳ vọng khi >0; chỉ qwen3_vl, tắt khi grad_checkpointing)
     s1_query_batch: int = 1           # số truy vấn (global + 4 part) gộp 1 lượt forward khi prefix KV; 5 = nhanh nhất, tốn VRAM nhất
+    s1_compile: bool = False          # torch.compile từng tầng decoder LLM, chỉ bật trong bước train Stage 1 (thử nghiệm)
+    s1_compile_backend: str = "inductor"  # inductor (cần triton trên GPU) | aot_eager | eager (kiểm thử CPU)
+    s1_compile_mode: str | None = None    # None | "max-autotune-no-cudagraphs" (chỉ inductor)
     s1_part_weight_clip: tuple = (0.25, 4.0)
     s1_format_warmup_steps: int = 0   # 0 = bỏ Pha 1b text khỏi Stage 1 (v2)
     s1_format_loss_weight: float = 0.5
@@ -197,6 +200,8 @@ def load_mllm_config(path, overrides: dict | None = None) -> MLLMConfig:
         raise ValueError(f"grpo_mode phải thuộc {GRPO_MODES}, nhận {cfg.grpo_mode!r}")
     if not 0.0 < cfg.rep_label <= 1.0:
         raise ValueError(f"rep_label phải nằm trong (0, 1], nhận {cfg.rep_label}")
+    if cfg.s1_compile and cfg.grad_checkpointing:
+        raise ValueError("s1_compile chưa hỗ trợ cùng grad_checkpointing")
     if not 1 <= cfg.s1_query_batch <= 5:
         raise ValueError("s1_query_batch phải thuộc [1, 5]")
     if cfg.batch_size < 1 or cfg.grad_accum < 1:
