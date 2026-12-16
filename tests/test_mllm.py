@@ -972,6 +972,8 @@ QWEN3_YAMLS = {
     "qwen3vl_4b_s1_residual": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_4b_s2_cf": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_4b_s2_outcome": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
+    "qwen3vl_2b_s2_cf": ("qwen_vl", "Qwen/Qwen3-VL-2B-Instruct"),
+    "qwen3vl_2b_s2_outcome": ("qwen_vl", "Qwen/Qwen3-VL-2B-Instruct"),
     "qwen35_4b_s1": ("qwen_vl", "Qwen/Qwen3.5-4B"),
     "qwen35_4b_s2_cf": ("qwen_vl", "Qwen/Qwen3.5-4B"),
 }
@@ -2196,8 +2198,8 @@ def test_s1_compile_decoder_layers_matches_eager_grads(tiny, tmp_path, q_batch):
 
 
 def test_qwen3vl_2b_s1_matches_4b_except_backbone():
-    """Pilot 2B chỉ khác bản 4B ở backbone/run_name; config HF (nếu có trong cache) giữ lưới 16x16 @ 512px và
-    `out_hidden_size` của merger == hidden LLM (2048) để projector/interleave khớp."""
+    """Pilot 2B chỉ khác bản 4B ở backbone/run_name và các nút tốc độ/VRAM (cùng batch hiệu dụng 32);
+    config HF (nếu có trong cache) giữ lưới 16x16 @ 512px và `out_hidden_size` == hidden LLM (2048)."""
     import dataclasses
     from mllm.config import load_mllm_config
 
@@ -2206,7 +2208,8 @@ def test_qwen3vl_2b_s1_matches_4b_except_backbone():
     c4 = load_mllm_config(cfg_dir / "qwen3vl_4b_s1.yaml")
     d2, d4 = dataclasses.asdict(c2), dataclasses.asdict(c4)
     diff = {k for k in d2 if d2[k] != d4[k]}
-    assert diff == {"vlm_name", "run_name"}, diff
+    assert {"vlm_name", "run_name"} <= diff <= {"vlm_name", "run_name", "batch_size", "grad_accum", "s1_query_batch"}, diff
+    assert c2.batch_size * c2.grad_accum == c4.batch_size * c4.grad_accum == 32
 
     transformers = pytest.importorskip("transformers")
     try:
@@ -2217,3 +2220,20 @@ def test_qwen3vl_2b_s1_matches_4b_except_backbone():
     assert t.hidden_size == 2048 and t.num_hidden_layers == 28
     assert v.out_hidden_size == t.hidden_size
     assert c2.vlm_image_size // (v.patch_size * v.spatial_merge_size) == 16
+
+
+def test_qwen3vl_2b_s2_matches_4b_except_backbone():
+    """Các YAML Stage 2 của 2B chỉ khác bản 4B tương ứng ở vlm_name, run_name, init_from (và nút VRAM grad_checkpointing)."""
+    import dataclasses
+    from mllm.config import load_mllm_config
+
+    cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "mllm"
+    c1 = load_mllm_config(cfg_dir / "qwen3vl_2b_s1.yaml")
+    for sfx in ("cf", "outcome"):
+        c2 = load_mllm_config(cfg_dir / f"qwen3vl_2b_s2_{sfx}.yaml")
+        c4 = load_mllm_config(cfg_dir / f"qwen3vl_4b_s2_{sfx}.yaml")
+        d2, d4 = dataclasses.asdict(c2), dataclasses.asdict(c4)
+        diff = {k for k in d2 if d2[k] != d4[k]}
+        assert {"vlm_name", "run_name", "init_from"} <= diff <= {"vlm_name", "run_name", "init_from", "grad_checkpointing"}, (sfx, diff)
+        assert c2.init_from == Path("checkpoints/mllm/qwen3vl_2b_s1")
+        assert c2.grad_checkpointing == c1.grad_checkpointing

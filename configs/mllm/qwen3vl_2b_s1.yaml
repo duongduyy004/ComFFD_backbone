@@ -42,8 +42,8 @@ strong_aug: true
 num_workers: 4
 val_max_frames: 4096 # val nhanh mỗi epoch; eval cuối luôn chấm 100%
 
-batch_size: 1 # 1 x 32 = batch hiệu dụng 32 (tăng lên 2x16 nếu smoke còn dư VRAM)
-grad_accum: 32
+batch_size: 2 # 1 x 32 = batch hiệu dụng 32 (tăng lên 2x16 nếu smoke còn dư VRAM)
+grad_accum: 16
 lr_proj: 1.0e-4
 lr_lora: 5.0e-5
 weight_decay: 0.01
@@ -54,7 +54,7 @@ use_part_probing: true # PA-O1: 1 global + 4 part queries (eyes, nose, mouth, sk
 s1_part_loss_weight: 0.5
 s1_mil_loss_weight: 0.2
 s1_prefix_kv_train: true
-s1_query_batch: 1 # thử --set s1_query_batch=5 ở smoke; chỉ đổi nếu peak_vram_s1 < ~14.2 GB và nhanh hơn
+s1_query_batch: 2 # thử --set s1_query_batch=5 ở smoke; chỉ đổi nếu peak_vram_s1 < ~14.2 GB và nhanh hơn
 s1_compile: true # cần triton-windows; đặt false nếu thiếu
 s1_part_weight_clip: [0.25, 4.0]
 s1_format_warmup_steps: 0 # bỏ Pha 1b text khỏi Stage 1
