@@ -23,7 +23,7 @@ lora_targets: [q_proj, k_proj, v_proj, o_proj]
 vision_lora_targets: [qkv, proj]
 vision_lora_last_k: 8
 freeze_vlm_vision: true
-grad_checkpointing: false # khớp qwen3vl_2b_s1.yaml; bật true nếu smoke S2 vượt ~14.2 GB
+grad_checkpointing: false      # khớp qwen3vl_2b_s1.yaml; bật true nếu smoke S2 vượt ~14.2 GB
 
 use_specialist: true
 use_mask_channel: false
