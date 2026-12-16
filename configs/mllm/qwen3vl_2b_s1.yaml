@@ -1,0 +1,65 @@
+# Stage 1 v2 PILOT (PA-F1 Interleaving): Qwen3-VL-2B-Instruct + raw_rep_filt đóng băng (RTX 5060 Ti 16 GB).
+# Giống hệt qwen3vl_4b_s1.yaml, chỉ đổi vlm_name + run_name. Mục đích: đo tốc độ/VRAM và so val AUC với 4B
+# cùng seed; kết quả 2B KHÔNG so thẳng với run 4B (khác kích thước LLM). Đặt ngưỡng so sánh trước khi chạy.
+# Chạy từ detector/:
+#   python -m mllm.cli smoke    --config configs/mllm/qwen3vl_2b_s1.yaml --steps 5
+#   python -m mllm.cli train-s1 --config configs/mllm/qwen3vl_2b_s1.yaml
+data_root: C:\duy_output\preprocessing_v2
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+ckpt_root: checkpoints/mllm
+run_name: qwen3vl_2b_s1
+seed: 0
+
+vlm_family: qwen_vl # auto | qwen_vl | llava | gemma3 | causal_lm
+vlm_class: AutoModelForImageTextToText
+vlm_image_size: 512 # patch 16 x merge 2 -> lưới 16x16 = 256 token, khớp 1-1 lưới 16x16 raw_rep_filt
+vlm_native_resize: true # resize 1 lần từ ảnh crop gốc sang 512x512 (tránh phóng ngược từ 224)
+vlm_name: Qwen/Qwen3-VL-2B-Instruct # LLM 28 tầng, hidden 2048 (projector tự dựng 2048 chiều); vision giống 4B
+vlm_chat_template: auto
+quant_4bit: false # pure bf16; bật true nếu có bitsandbytes
+
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+lora_targets: [q_proj, k_proj, v_proj, o_proj]
+vision_lora_targets: [qkv, proj] # PA-3B: mở LoRA cho 8 block cuối ViT (giữ 16 block đầu & merger đóng băng)
+vision_lora_last_k: 8
+lr_vision_lora: 2.0e-5
+freeze_vlm_vision: true
+grad_checkpointing: false
+
+use_specialist: true
+use_mask_channel: false # Gate 0: dùng raw_rep_filt (không mask_loss)
+specialist_tap_layers: [] # tùy chọn: [12, 18, 24] để gộp đa tầng CLIP ViT-L/14
+fusion_mode: interleave # PA-F1: xen kẽ chuẩn 3D M-RoPE (515 tokens); dự phòng: residual
+projector_downsample: false # giữ nguyên lưới 16x16 = 256 spatial tokens (bỏ Conv2d k=2,s=2)
+projector_pos_2d: false
+projector_warmup_steps: 150 # PA-W1: warm-up projector 150 bước đầu trước khi mở LoRA
+
+frames_per_video: 12 # 3 epoch phủ toàn bộ ~32 frame/video FF++
+rep_label: 0.9
+strong_aug: true
+num_workers: 4
+val_max_frames: 4096 # val nhanh mỗi epoch; eval cuối luôn chấm 100%
+
+batch_size: 1 # 1 x 32 = batch hiệu dụng 32 (tăng lên 2x16 nếu smoke còn dư VRAM)
+grad_accum: 32
+lr_proj: 1.0e-4
+lr_lora: 5.0e-5
+weight_decay: 0.01
+warmup_frac: 0.05
+s1_epochs: 3
+s1_vocab_ce_weight: 0.1
+use_part_probing: true # PA-O1: 1 global + 4 part queries (eyes, nose, mouth, skin)
+s1_part_loss_weight: 0.5
+s1_mil_loss_weight: 0.2
+s1_prefix_kv_train: true
+s1_query_batch: 1 # thử --set s1_query_batch=5 ở smoke; chỉ đổi nếu peak_vram_s1 < ~14.2 GB và nhanh hơn
+s1_compile: true # cần triton-windows; đặt false nếu thiếu
+s1_part_weight_clip: [0.25, 4.0]
+s1_format_warmup_steps: 0 # bỏ Pha 1b text khỏi Stage 1
+dual_adapter: true # PA-E1: "det" đóng băng sau Stage 1; "explain" dùng cho Stage 2
+patience: 2
+
+eval_batch_size: 16
+rationale_batch_size: 4

@@ -2,3 +2,8 @@
 
 Trạng thái: chưa chạy thử.
 """
+
+from ._cache_env import set_local_cache_dirs as _set_local_cache_dirs
+
+# Trọng số HF (CLIP, Qwen-VL) ghi vào <detector>/hf_cache, không vào ~/.cache trên ổ C.
+_set_local_cache_dirs()

@@ -968,6 +968,7 @@ def test_lora_coverage_qwen35(tiny, tmp_path):
 
 QWEN3_YAMLS = {
     "qwen3vl_4b_s1": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
+    "qwen3vl_2b_s1": ("qwen_vl", "Qwen/Qwen3-VL-2B-Instruct"),
     "qwen3vl_4b_s1_residual": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_4b_s2_cf": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_4b_s2_outcome": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
@@ -1186,6 +1187,28 @@ def test_import_mllm_defaults_hf_home_to_detector_hf_cache():
 def test_import_mllm_respects_user_hf_home(tmp_path):
     (hf_home, _), _ = _hf_env_after_import({"HF_HOME": str(tmp_path)})
     assert Path(hf_home) == tmp_path
+
+
+@pytest.mark.parametrize("entry", ["mllm.cli", "ffd.cli", "ffd"])
+def test_entrypoints_put_hf_cache_in_detector(entry):
+    """`python -m mllm.cli` / `python -m ffd.cli` (specialist CLIP): trọng số HF mặc định nằm trong
+    <detector>/hf_cache; cache torch.compile giữ mặc định của PyTorch (không bị đặt lại)."""
+    import os
+    import subprocess
+    import sys
+
+    keys = ("HF_HOME", "HF_HUB_CACHE", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
+    env = {k: v for k, v in os.environ.items() if k not in keys}
+    code = (
+        f"import {entry}, os, huggingface_hub.constants as c, transformers;"
+        "print(c.HF_HUB_CACHE);print(os.environ.get('TORCHINDUCTOR_CACHE_DIR'));"
+        "print(os.environ.get('TRITON_CACHE_DIR'))"
+    )
+    root = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, check=True)
+    hub, ind, tri = out.stdout.strip().splitlines()
+    assert Path(hub) == root / "hf_cache" / "hub"
+    assert ind == "None" and tri == "None"
 
 
 
@@ -2170,3 +2193,27 @@ def test_s1_compile_decoder_layers_matches_eager_grads(tiny, tmp_path, q_batch):
     # Ra khỏi bước train: các tầng decoder trở về eager
     assert all(layer._compiled_call_impl is None for layer in model._llm_decoder_layers())
     torch._dynamo.reset()
+
+
+def test_qwen3vl_2b_s1_matches_4b_except_backbone():
+    """Pilot 2B chỉ khác bản 4B ở backbone/run_name; config HF (nếu có trong cache) giữ lưới 16x16 @ 512px và
+    `out_hidden_size` của merger == hidden LLM (2048) để projector/interleave khớp."""
+    import dataclasses
+    from mllm.config import load_mllm_config
+
+    cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "mllm"
+    c2 = load_mllm_config(cfg_dir / "qwen3vl_2b_s1.yaml")
+    c4 = load_mllm_config(cfg_dir / "qwen3vl_4b_s1.yaml")
+    d2, d4 = dataclasses.asdict(c2), dataclasses.asdict(c4)
+    diff = {k for k in d2 if d2[k] != d4[k]}
+    assert diff == {"vlm_name", "run_name"}, diff
+
+    transformers = pytest.importorskip("transformers")
+    try:
+        hf = transformers.AutoConfig.from_pretrained(c2.vlm_name, local_files_only=True)
+    except OSError:
+        pytest.skip("Qwen3-VL-2B config chưa có trong cache HF")
+    t, v = hf.text_config, hf.vision_config
+    assert t.hidden_size == 2048 and t.num_hidden_layers == 28
+    assert v.out_hidden_size == t.hidden_size
+    assert c2.vlm_image_size // (v.patch_size * v.spatial_merge_size) == 16
