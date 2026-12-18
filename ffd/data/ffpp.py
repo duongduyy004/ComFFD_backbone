@@ -1,4 +1,4 @@
-"""Đọc dữ liệu đã tiền xử lý TỪ ĐĨA (không import preprocessing). Hợp đồng do preprocess_ffpp.py sinh:
+"""Đọc dữ liệu đã tiền xử lý TỪ ĐĨA (không import preprocessing). Hợp đồng do preprocessing/ffpp_raw.py, ffpp_rep.py, celebdf.py sinh:
 
 <data_root>/ffpp/{manifest_raw.parquet, manifest_aug.parquet, drops.parquet, params.json}, ảnh tại `path`
 (posix, tương đối với <data_root>/ffpp); <data_root>/celebdf/{manifest.parquet, drops.parquet}.

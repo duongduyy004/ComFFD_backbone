@@ -1,4 +1,4 @@
-"""Sinh data_root TỔNG HỢP (MINH HỌA, không phải FF++/Celeb-DF thật) đúng hợp đồng dữ liệu của preprocess_ffpp:
+"""Sinh data_root TỔNG HỢP (MINH HỌA, không phải FF++/Celeb-DF thật) đúng hợp đồng dữ liệu của preprocessing (ffpp_raw.py, ffpp_rep.py, celebdf.py):
 <root>/ffpp/{raw/..jpg, aug/train/rep/..jpg (+ mask .png), manifest_raw.parquet, manifest_aug.parquet, drops.parquet,
 params.json}, <root>/celebdf/{test/..jpg, manifest.parquet, drops.parquet}. Như preprocessing v2: ảnh JPEG q95 4:4:4
 ở kích thước crop gốc, không vuông, khác nhau theo target (`w`, `h` trong manifest); mask PNG cùng kích thước với ảnh.
