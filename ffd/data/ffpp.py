@@ -21,8 +21,8 @@ def ffpp_dir(data_root) -> Path:
     return Path(data_root) / "ffpp"
 
 
-def celebdf_dir(data_root) -> Path:
-    return Path(data_root) / "celebdf"
+def celebdf_dir(data_root, name: str = "celebdf") -> Path:
+    return Path(data_root) / name
 
 
 def _read(path: Path) -> pd.DataFrame:
@@ -31,7 +31,7 @@ def _read(path: Path) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def frames(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None) -> pd.DataFrame:
+def frames(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None, celebdf_name: str = "celebdf") -> pd.DataFrame:
     """Frame một split FF++ (lọc `split`) hoặc toàn Celeb-DF. Cột: path (tuyệt đối), label, method, video_id,
     frame_idx (+ src_video_id với FF++). Celeb-DF: method = "real"/"fake" theo label."""
     if dataset == "ffpp":
@@ -41,7 +41,7 @@ def frames(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None) ->
         man["src_video_id"] = man.video_id.astype(str)
         man["video_id"] = man.method.astype(str) + "/" + man.src_video_id
     elif dataset == "celebdf":
-        root = celebdf_dir(data_root)
+        root = celebdf_dir(data_root, celebdf_name)
         man = _read(root / "manifest.parquet").copy()
         man["method"] = man.label.map({0: "real", 1: "fake"})
         man["video_id"] = man.video_id.astype(str)
@@ -92,13 +92,14 @@ def aug_frames(data_root, manifest: str = "manifest_aug") -> pd.DataFrame:
     return out.reset_index(drop=True)
 
 
-def dropped_videos(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None) -> int:
+def dropped_videos(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None,
+                   celebdf_name: str = "celebdf") -> int:
     """Số video bị loại hẳn (level == "video"; FF++ thêm kind == "" và đúng split), tính theo video duy nhất."""
     if dataset == "ffpp":
         d = _read(ffpp_dir(data_root) / "drops.parquet")
         d = d[(d.level == "video") & (d.kind == "") & (d.split == split)]
         return len(d[["method", "video_id"]].drop_duplicates())
-    d = _read(celebdf_dir(data_root) / "drops.parquet")
+    d = _read(celebdf_dir(data_root, celebdf_name) / "drops.parquet")
     return int(d[d.level == "video"].video_id.nunique())
 
 
@@ -106,10 +107,10 @@ def _sha(path: Path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
-def data_hashes(data_root, aug_manifest: str = "manifest_aug") -> dict:
+def data_hashes(data_root, aug_manifest: str = "manifest_aug", celebdf_name: str = "celebdf") -> dict:
     """sha256 (hex) byte file của params.json và các manifest; file thiếu -> None. Khóa "aug" băm manifest rep mà
     run đọc (`aug_manifest`: manifest_aug hoặc manifest_aug_blend)."""
-    f, c = ffpp_dir(data_root), celebdf_dir(data_root)
+    f, c = ffpp_dir(data_root), celebdf_dir(data_root, celebdf_name)
     return {"params_json_sha256": _sha(f / "params.json"),
             "manifest_sha256": {"raw": _sha(f / "manifest_raw.parquet"), "aug": _sha(f / f"{aug_manifest}.parquet"),
                                 "celebdf": _sha(c / "manifest.parquet")}}

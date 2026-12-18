@@ -77,12 +77,16 @@ def _cmd_eval(a):
     bad = [x for x in datasets if x not in EVAL_DATASETS]
     if bad or not datasets:
         raise SystemExit(f"Lỗi eval: --datasets không hợp lệ {bad}; chỉ {list(EVAL_DATASETS)} (không rỗng)")
-    if (run / "result.json").exists() and not a.force:
-        raise SystemExit(f"Lỗi eval: {run / 'result.json'} đã có; dùng --force để chấm lại và ghi đè")
+    alt = a.celebdf_name != "celebdf"
+    if alt:
+        datasets = ("celebdf",)  # chỉ chấm Celeb-DF từ thư mục thay thế
+    out = run / (f"result_{a.celebdf_name}.json" if alt else "result.json")
+    if out.exists() and not a.force:
+        raise SystemExit(f"Lỗi eval: {out} đã có; dùng --force để chấm lại và ghi đè")
     from .evaluate import evaluate_run
 
     try:
-        print(evaluate_run(run, data_root=a.data_root, datasets=datasets))
+        print(evaluate_run(run, data_root=a.data_root, datasets=datasets, celebdf_name=a.celebdf_name))
     except ValueError as e:
         raise SystemExit(f"Lỗi eval: {e}") from e
 
@@ -178,6 +182,9 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--datasets", default=",".join(EVAL_DATASETS),
                    help="danh sách cách nhau bởi dấu phẩy (val,ffpp_test,celebdf)")
     e.add_argument("--force", action="store_true", help="ghi đè result.json đã có")
+    e.add_argument("--celebdf-name", default="celebdf",
+                   help="thư mục Celeb-DF dưới data_root (vd celebdf_full); khác mặc định thì chỉ chấm celebdf, "
+                        "ghi result_<name>.json, không đụng result.json")
     e.set_defaults(fn=_cmd_eval)
 
     ca = sp.add_parser("calib", parents=[common],

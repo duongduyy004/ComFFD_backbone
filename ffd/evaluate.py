@@ -54,20 +54,28 @@ def _cfg_from_info(info: dict, data_root=None) -> TrainConfig:
     return TrainConfig(**d)
 
 
-def _frames_of(cfg: TrainConfig, ds: str) -> tuple[pd.DataFrame, int]:
+def _frames_of(cfg: TrainConfig, ds: str, celebdf_name: str = "celebdf") -> tuple[pd.DataFrame, int]:
     allow_read("eval", _GUARD[ds])  # ngay trước khi mở
     if ds == "val":
         return D.frames(cfg.data_root, "ffpp", "val"), D.dropped_videos(cfg.data_root, "ffpp", "val")
     if ds == "ffpp_test":
         return D.frames(cfg.data_root, "ffpp", "test"), D.dropped_videos(cfg.data_root, "ffpp", "test")
-    return D.frames(cfg.data_root, "celebdf", None), D.dropped_videos(cfg.data_root, "celebdf", None)
+    return (D.frames(cfg.data_root, "celebdf", None, celebdf_name),
+            D.dropped_videos(cfg.data_root, "celebdf", None, celebdf_name))
 
 
 def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, device=None,
-                 batch_size: int | None = None) -> Path:
-    """Chấm best.pt của `run` trên `datasets`; ghi scores_*.parquet + result.json, trả đường dẫn result.json."""
+                 batch_size: int | None = None, celebdf_name: str = "celebdf") -> Path:
+    """Chấm best.pt của `run` trên `datasets`; ghi scores_*.parquet + result.json, trả đường dẫn result.json.
+
+    `celebdf_name` != "celebdf" (vd "celebdf_full"): chỉ chấm Celeb-DF từ <data_root>/<celebdf_name>/, bỏ kiểm hash
+    manifest Celeb-DF so với lúc train (tập preprocess khác), ghi scores_<name>.parquet + result_<name>.{json,md}
+    và KHÔNG đụng result.json / scores_celebdf.parquet cũ. Trạng thái: chưa chạy thử."""
     run = Path(run)
     datasets = tuple(datasets)
+    alt = celebdf_name != "celebdf"
+    if alt and datasets != ("celebdf",):
+        raise ValueError(f"celebdf_name={celebdf_name!r} chỉ dùng với datasets=('celebdf',), nhận {datasets}")
     bad = [d for d in datasets if d not in DATASETS]
     if bad or not datasets:
         raise ValueError(f"datasets không hợp lệ {bad}; chỉ {list(DATASETS)} (không rỗng)")
@@ -82,15 +90,15 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
     if not rec:
         raise ValueError("run_info thiếu data_hashes; không kiểm được dữ liệu có đổi không")
     rec_man = rec.get("manifest_sha256") or {}
-    now = D.data_hashes(cfg.data_root)
+    now = D.data_hashes(cfg.data_root, celebdf_name=celebdf_name)
     if now["manifest_sha256"]["raw"] != rec_man.get("raw"):
         raise ValueError("manifest_raw.parquet khác lúc train (dữ liệu tiền xử lý đã đổi); không chấm điểm")
     if now["params_json_sha256"] != rec.get("params_json_sha256"):
         raise ValueError("params.json khác lúc train (tham số tiền xử lý đã đổi); không chấm điểm")
     # Mọi kiểm hash dữ liệu làm trước khi chấm: lỗi -> không ghi scores/result nào.
-    celeb_ok = (D.celebdf_dir(cfg.data_root) / "manifest.parquet").exists()
+    celeb_ok = (D.celebdf_dir(cfg.data_root, celebdf_name) / "manifest.parquet").exists()
     celeb_rec = rec_man.get("celebdf")
-    if "celebdf" in datasets and celeb_ok and celeb_rec is not None and now["manifest_sha256"]["celebdf"] != celeb_rec:
+    if not alt and "celebdf" in datasets and celeb_ok and celeb_rec is not None and now["manifest_sha256"]["celebdf"] != celeb_rec:
         raise ValueError("celebdf/manifest.parquet khác lúc train; không chấm điểm")
 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -133,20 +141,22 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
         res["aug_stats"] = info["aug_stats"]
     for ds in datasets:
         if ds == "celebdf" and not celeb_ok:
-            res[ds] = {"skipped": f"không có {cfg.data_root}/celebdf/manifest.parquet"}
+            res[ds] = {"skipped": f"không có {cfg.data_root}/{celebdf_name}/manifest.parquet"}
             continue
         if ds == "celebdf":  # provenance: hash manifest Celeb-DF thực sự được chấm
             res["config"]["manifest_sha256"]["celebdf"] = now["manifest_sha256"]["celebdf"]
-        df, dropped = _frames_of(cfg, ds)
+        df, dropped = _frames_of(cfg, ds, celebdf_name)
         df = df.copy()
         df["logit"] = score_frames(model, df, bs, device, cfg.num_workers, f"eval {ds}").astype("float64")
-        write_parquet_atomic(df[_SCORE_COLS].reset_index(drop=True), run / f"scores_{ds}.parquet")
+        write_parquet_atomic(df[_SCORE_COLS].reset_index(drop=True),
+                             run / f"scores_{celebdf_name if alt else ds}.parquet")
         res[ds] = metrics.frame_block(df, dropped)
         if ds == "ffpp_test":
             res[ds]["auc_per_method"] = metrics.auc_per_method(df)
     name = run_name_of(cfg)
-    tables.write_text_atomic(tables.result_markdown(res, name), run / "result.md")
-    out = run / "result.json"
+    suffix = f"_{celebdf_name}" if alt else ""
+    tables.write_text_atomic(tables.result_markdown(res, name), run / f"result{suffix}.md")
+    out = run / f"result{suffix}.json"
     write_json_atomic(res, out)
     print(f"[{name}] kết quả best.pt (epoch {res['best_epoch']}/{res['epochs_run']}):\n{tables.result_text(res)}",
           flush=True)
