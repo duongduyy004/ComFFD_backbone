@@ -1,7 +1,7 @@
 # Arm 1 (CompFFD/ablation_arms_design.md): raw_rep_filt + batch cân bằng 16/8/8, nhãn mềm rep 0.9, StrongAug.
 # Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml
 # Chưa chạy thử trên GPU.
-data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
+data_root: C:\duy_output\preprocessing # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_l14/lora/checkpoints
 
 model_class: CLIPVisionModel

@@ -1,6 +1,6 @@
 # Đối chứng FF++ raw + mọi rep chưa lọc + batch cân bằng 16:8:8 + nhãn mềm rep 0.9 + StrongAug (chỉ khác raw_rep_filt ở bộ lọc rep).
 # Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml
-data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
+data_root: C:\duy_output\preprocessing # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_l14/lora/checkpoints
 
 model_class: CLIPVisionModel
