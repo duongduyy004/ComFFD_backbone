@@ -371,23 +371,17 @@ def test_train_uses_balanced_sampler(cfg_tiny, tiny):
     assert json.loads((d / "done.flag").read_text())["total_steps"] == 2 * 4
 
 
-def test_train_arm2_reads_blend_manifest(cfg_tiny, tiny, tmp_path):
-    """Arm 2 trên dữ liệu tổng hợp: manifest blend, sampler cân bằng, batch/epoch theo N của Arm 0 (104 -> 4)."""
-    import hashlib
-
-    from synth_ffpp import make_data_root
-
-    root = make_data_root(tmp_path / "d", blend=True)
-    c = dataclasses.replace(cfg_tiny, data_root=root, arm="raw_rep_filt", run_name="a2", sampler="balanced",
-                            aug_manifest="manifest_aug_blend", rep_label=0.9, strong_aug=True, max_epochs=2)
+def test_train_raw_rep_custom_quota_and_match_raw_steps(cfg_tiny, tiny):
+    """Hướng 2: raw_rep dùng rep_frac=0.125 (16/12/4 ở bs=32), match_raw_steps=True (khớp số batch của raw = 96/32 = 3),
+    và nhãn mềm theo diện tích [0.7, 0.9]."""
+    c = dataclasses.replace(cfg_tiny, arm="raw_rep", run_name="rr_h2", sampler="balanced",
+                            rep_frac=0.125, match_raw_steps=True, rep_label=0.9, rep_label_min=0.7,
+                            rep_label_area=0.10, strong_aug=True, max_epochs=2)
     d = run(c, tiny)
     log = pd.read_csv(d / "train_log.csv")
-    assert (log.frac_real == 0.5).all() and (log.frac_rep == 0.25).all()  # 7 rep < hạn ngạch 8: bốc có hoàn lại
-    assert json.loads((d / "done.flag").read_text())["total_steps"] == 2 * 4
-    info = json.loads((d / "run_info.json").read_text(encoding="utf-8"))
-    assert info["aug_stats"]["n_rep_before_blend_drop"] == 8 and info["aug_stats"]["n_rep"] == 7
-    assert info["data_hashes"]["manifest_sha256"]["aug"] == hashlib.sha256(
-        (root / "ffpp" / "manifest_aug_blend.parquet").read_bytes()).hexdigest()
+    assert (log.frac_real == 0.5).all() and (log.frac_rep == 0.125).all()
+    assert json.loads((d / "done.flag").read_text())["total_steps"] == 2 * 3  # ceil(96 / 32) = 3 batch/epoch
+    assert json.loads((d / "run_info.json").read_text(encoding="utf-8"))["aug_stats"] == {"n_rep": 16}
 
 
 def test_train_step_with_mask_loss_runs(cfg_tiny, tiny):

@@ -58,10 +58,8 @@ preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm `--set da
 | Arm | YAML (`backbones/clip_vit_l14/lora/`) | Khóa mới so với arm trước |
 |---|---|---|
 | đối chứng | `raw.yaml` | `arm: raw`, `sampler: balanced` (16/16), `strong_aug: true` |
-| đối chứng | `raw_rep.yaml` | `arm: raw_rep` (mọi rep, không lọc), `sampler: balanced` (16/8/8), `rep_label: 0.9`, `strong_aug: true` |
-| 1 | `raw_rep_filt.yaml` | `sampler: balanced` (batch 16/8/8, độ dài epoch = Arm 0), `rep_label: 0.9`, `strong_aug: true` |
-| 1+Mask | `raw_rep_filt_mask_noblend.yaml` | Arm 1 + `mask_loss: true`, `lambda_seg: 0.3` (giữ `aug_manifest: manifest_aug`, bỏ qua Arm 2) |
-| 2 | `raw_rep_filt_blend.yaml` | `aug_manifest: manifest_aug_blend` (rep dựng lại bằng `preprocessing/build_rep_blend.py`) |
+| đối chứng | `raw_rep.yaml` | `arm: raw_rep` (mọi rep), `sampler: balanced` (`rep_frac: 0.125` -> 16/12/4, `match_raw_steps: true`), nhãn mềm theo diện tích `[0.7, 0.9]`, `strong_aug: true` |
+| 1 | `raw_rep_filt.yaml` | `sampler: balanced` (batch 16/8/8), `rep_label: 0.9`, `strong_aug: true` |
 | 3 | `raw_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ khi inference) |
 | 4 | `raw_rep_filt_stress.yaml` | `peft: lora+ln`, `lr_ln: 2e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
 | 5 | (không có YAML) | `calib`: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
@@ -107,13 +105,7 @@ PowerShell, thư mục `detector/`, đã activate `.venv`; `$cfg` = YAML của a
    python -m ffd.cli gpucheck --config $cfg [--compile]
    if ($LASTEXITCODE -ne 0) { throw "gpucheck FAIL: không chạy thật" }
    ```
-3. **Trước Arm 2** (trong `preprocessing/`, venv preprocessing; `<out_root>` = `data_root`):
-   ```powershell
-   python build_rep_blend.py <out_root> --check          # kiểm giả thiết nguồn fake (lệch >= 3 mức xám thì dừng)
-   python build_rep_blend.py <out_root>                  # dry-run: chỉ đếm, không ghi
-   python build_rep_blend.py <out_root> --write          # ghi ffpp/aug_blend/, manifest_aug_blend.parquet, rep_blend_report.json
-   ```
-4. **train** từng arm. Lệnh tự chạy `eval` sau khi train xong; thêm `--no-eval` nếu chỉ muốn train.
+3. **train** từng arm. Lệnh tự chạy `eval` sau khi train xong; thêm `--no-eval` nếu chỉ muốn train.
    ```powershell
    python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml [--resume | --force] [--no-eval]
    python -m ffd.cli eval  --run backbones/clip_vit_l14/lora/checkpoints/<run_name> [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]

@@ -103,11 +103,10 @@ def test_eval_rejects_bad_datasets(tmp_path):
     assert r.returncode != 0 and "bogus" in r.stderr and "Traceback" not in r.stderr
 
 
-# ---- Arm 1-5: YAML và lệnh chạy (06/12/2026) ----
-ARM_YAMLS = ["raw_rep_filt", "raw_rep_filt_blend", "raw_rep_filt_mask", "raw_rep_filt_stress"]
+# ---- Arm 1-5: YAML và lệnh chạy (đã gỡ Arm 2 rep_blend 20/12/2026) ----
+ARM_YAMLS = ["raw_rep_filt", "raw_rep_filt_mask", "raw_rep_filt_stress"]
 INTRODUCES = {  # khóa mỗi arm được phép đổi so với arm liền trước (ngoài run_name) và khóa bắt buộc phải đổi
     "raw_rep_filt": ({"arm", "sampler", "rep_label", "strong_aug"}, {"sampler", "rep_label", "strong_aug"}),
-    "raw_rep_filt_blend": ({"aug_manifest"}, {"aug_manifest"}),
     "raw_rep_filt_mask": ({"mask_loss", "lambda_seg"}, {"mask_loss"}),
     "raw_rep_filt_stress": ({"peft", "lr_ln", "p_stress", "stress_k"}, {"peft", "p_stress"}),
 }
@@ -125,27 +124,17 @@ def _arm_cfgs():
 
 
 def test_all_arm_yamls_load_and_chain():
-    from ffd.config import config_hash, load_train_config
+    from ffd.config import config_hash
 
-    _, cfgs, dc = _arm_cfgs()
+    root, cfgs, dc = _arm_cfgs()
     for prev, cur, name in zip(cfgs, cfgs[1:], ARM_YAMLS):
         a, b = dc.asdict(prev), dc.asdict(cur)
         diff = {k for k in b if a[k] != b[k]} - {"run_name"}
         allowed, required = INTRODUCES[name]
         assert required <= diff <= allowed, (name, sorted(diff))
         assert cur.run_name == name and cur.arm == "raw_rep_filt"
-    assert len({config_hash(c) for c in cfgs}) == len(cfgs)  # Arm 0-4 có hash khác nhau
-    root = _arm_cfgs()[0]  # config.yaml + đối chứng raw, raw_rep + Arm 1-4 + nhánh thử nghiệm (Arm 1 + Mask, bỏ Arm 2)
-    extra_yamls = {"raw_rep_filt_mask_noblend"}
-    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", *ARM_YAMLS, *extra_yamls}
-    # Arm 1 + Mask Loss (bỏ qua Arm 2 / rep_blend): chỉ khác raw_rep_filt ở mask_loss (và run_name), giữ manifest_aug
-    arm1 = cfgs[1]
-    arm1_mask = load_train_config(root / "raw_rep_filt_mask_noblend.yaml")
-    a1, am = dc.asdict(arm1), dc.asdict(arm1_mask)
-    assert {k for k in am if a1[k] != am[k]} - {"run_name"} == {"mask_loss"}
-    assert arm1_mask.run_name == "raw_rep_filt_mask_noblend"
-    assert arm1_mask.aug_manifest == "manifest_aug" and arm1_mask.mask_loss is True and arm1_mask.lambda_seg == 0.3
-    assert config_hash(arm1_mask) not in {config_hash(c) for c in cfgs}
+    assert len({config_hash(c) for c in cfgs}) == len(cfgs)
+    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", *ARM_YAMLS}
 
 
 def test_strong_aug_baseline_yamls_load():
@@ -154,15 +143,15 @@ def test_strong_aug_baseline_yamls_load():
     from ffd.config import config_hash, load_train_config
 
     root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
-    want = {"raw": ("raw", "balanced"), "raw_rep": ("raw_rep", "balanced")}
-    cfgs = []
-    for name, (arm, sampler) in want.items():
-        c = load_train_config(root / f"{name}.yaml")
-        assert c.run_name == name and c.arm == arm and c.sampler == sampler and c.strong_aug is True
-        cfgs.append(c)
-    assert config_hash(cfgs[0]) == "a1031788ec1f" and config_hash(cfgs[1]) == "f165a0967345"  # = trước 09/12/2026
+    raw = load_train_config(root / "raw.yaml")
+    rep = load_train_config(root / "raw_rep.yaml")
+    assert raw.run_name == "raw" and raw.arm == "raw" and raw.sampler == "balanced" and raw.strong_aug is True
+    assert rep.run_name == "raw_rep" and rep.arm == "raw_rep" and rep.sampler == "balanced" and rep.strong_aug is True
+    assert rep.rep_frac == 0.125 and rep.match_raw_steps is True
+    assert rep.rep_label == 0.9 and rep.rep_label_min == 0.7 and rep.rep_label_area == 0.10
+    assert config_hash(raw) == "a1031788ec1f"
     arm1 = load_train_config(root / "raw_rep_filt.yaml")
-    assert len({config_hash(c) for c in [*cfgs, arm1]}) == len(cfgs) + 1
+    assert len({config_hash(c) for c in (raw, rep, arm1)}) == 3
 
 
 def test_readme_lists_arm_commands():
@@ -170,15 +159,13 @@ def test_readme_lists_arm_commands():
     from pathlib import Path
 
     text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-    # README 09/12/2026: bảng arm ghi thư mục ở tiêu đề cột, mỗi dòng một `<arm>.yaml`; lệnh train trỏ tới Arm 1
     assert "| YAML (`backbones/clip_vit_l14/lora/`) |" in text
     for n in ARM_YAMLS:
         assert re.search(rf"^\| \d \| `{n}\.yaml` \|", text, re.M), n
     assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml" in text
     assert re.search(r"ffd\.cli eval +--run", text)
-    for s in ("ffd.cli calib --run", "build_rep_blend.py", "--check", "--write"):
-        assert s in text, s
-    assert text.index("--check") < text.index("--write")  # đúng thứ tự: kiểm, dry-run, rồi ghi
+    assert "ffd.cli calib --run" in text
+    assert "build_rep_blend.py" not in text
 
 
 def test_cli_train_auto_runs_eval(tmp_path, monkeypatch):

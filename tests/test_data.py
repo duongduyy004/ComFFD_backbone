@@ -174,8 +174,7 @@ def test_raw_and_raw_rep_items(data_root):
     assert rep.aug_stats == {"n_rep": 16} and int((rep.items.source == "rep").sum()) == 16 and len(rep) == 112
     filt = TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)
     assert set(filt.items.path[filt.items.source == "rep"]) < set(rep.items.path[rep.items.source == "rep"])
-    with pytest.raises(ValueError, match="manifest_aug_blend"):
-        TrainList(data_root, "raw_rep", 0, 0.5, 95, aug_manifest="manifest_aug_blend")
+    assert raw.n_raw == rep.n_raw == filt.n_raw == 96
 
 
 def test_legacy_seam_rows_never_used(data_root, tmp_path):
@@ -300,53 +299,18 @@ def test_trainlist_targets(data_root):
         assert r["target"] == want and r["weight"] == 1.0 and r["label"] == float(it.label[i])
 
 
-# ---- Arm 2: manifest rep_blend (06/12/2026) ----
-BLEND = "manifest_aug_blend"
-
-
-@pytest.fixture(scope="module")
-def blend_root(tmp_path_factory):
-    from synth_ffpp import make_data_root
-
-    return make_data_root(tmp_path_factory.mktemp("blend_root"), blend=True)
-
-
-def test_trainlist_blend_targets_and_weights(blend_root):
-    ds = TrainList(blend_root, "raw_rep_filt", 0, 0.5, 95, rep_label=0.7, aug_manifest=BLEND)
-    man = pd.read_parquet(blend_root / "ffpp" / f"{BLEND}.parquet")
-    rep = ds.items[ds.items.source == "rep"]
-    assert len(rep) == len(man) == 7 and ds.weighted
-    got = {(round(ds[int(i)]["target"], 2), ds[int(i)]["weight"]) for i in rep.index}
-    assert got == {(0.85, 0.5), (0.9, 1.0)}  # lấy từ manifest, rep_label=0.7 bị ghi đè
-    raw = ds.items[ds.items.source == "raw"].index[0]
-    assert ds[int(raw)]["weight"] == 1.0 and ds[int(raw)]["target"] == float(ds.items.label[raw])
-    assert ds.aug_stats == {"n_rep": 7, "n_rep_before_filter": 16, "tau_m": pytest.approx(0.05),
-                            "n_rep_before_blend_drop": 8}
-    assert ds.n_arm0 == len(ds) + 1  # N của Arm 0 = raw + rep đã lọc, TRƯỚC khi blend bỏ dòng diện tích nhỏ
-    assert TrainList(blend_root, "raw_rep_filt", 0, 0.5, 95).n_arm0 == len(TrainList(blend_root, "raw_rep_filt",
-                                                                                     0, 0.5, 95))
-
-
-def test_blend_manifest_missing_raises_clear_error(data_root):
-    with pytest.raises(FileNotFoundError, match="build_rep_blend"):
-        TrainList(data_root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
-    with pytest.raises(FileNotFoundError, match="build_rep_blend"):
-        aug_frames(data_root, BLEND)
-
-
-def test_aug_frames_rejects_unknown_manifest(blend_root):
-    with pytest.raises(ValueError):
-        aug_frames(blend_root, "manifest_x")
-
-
-def test_blend_manifest_tid_leak_rejected(blend_root, tmp_path):
-    root = _copy(blend_root, tmp_path / "r")
-    p = root / "ffpp" / f"{BLEND}.parquet"
-    m = pd.read_parquet(p)
-    m.loc[0, "tid"] = "999"
-    m.to_parquet(p, index=False)
-    with pytest.raises(LeakageError):
-        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
+# ---- Nhãn mềm rep theo diện tích ghép (20/12/2026) ----
+def test_trainlist_area_aware_rep_targets(data_root):
+    """rep_label_min bật: nhãn rep co giãn tuyến tính theo mask_frac_final trong [rep_label_min, rep_label]; raw giữ nguyên."""
+    ds = TrainList(data_root, "raw_rep", 0, 0.5, 95, rep_label=0.9, rep_label_min=0.7, rep_label_area=0.10)
+    aug = aug_frames(data_root)
+    rep_idx = list(ds.items.index[ds.items.source == "rep"])
+    assert len(rep_idx) == len(aug)
+    for idx, mf in zip(rep_idx, aug.mask_frac_final):
+        want = 0.7 + 0.2 * min(float(mf) / 0.10, 1.0)
+        assert ds[int(idx)]["target"] == pytest.approx(want) and ds[int(idx)]["weight"] == 1.0
+    raw_idx = int(ds.items.index[ds.items.source == "raw"][0])
+    assert ds[raw_idx]["target"] == float(ds.items.label[raw_idx])
 
 
 # ---- Arm 3: mask patch cho TrainList (06/12/2026) ----
@@ -383,33 +347,3 @@ def test_dataset_mask_weights(data_root):
     assert fake["mask_w"] == 0.0 and fake["mask"].abs().sum() == 0  # FF++ fake không có mask: không tính loss mask
     assert rep["mask_w"] == 1.0 and rep["mask"].sum() > 0 and 0 <= float(rep["mask"].min()) <= float(rep["mask"].max()) <= 1
     assert "mask" not in TrainList(data_root, "raw_rep_filt", 0, 0.5, 95)[0]  # mặc định không đọc mask
-
-
-# ---- sau review cuối: ràng buộc manifest blend với nguồn ----
-def _blend_copy(blend_root, tmp_path):
-    return _copy(blend_root, tmp_path / "bc")
-
-
-def test_blend_manifest_must_match_current_manifest_aug(blend_root, tmp_path):
-    root = _blend_copy(blend_root, tmp_path)
-    p = root / "ffpp" / "manifest_aug.parquet"
-    m = pd.read_parquet(p)
-    m.loc[m.index[0], "r"] = 0.123  # manifest_aug dựng lại sau khi build blend
-    m.to_parquet(p, index=False)
-    with pytest.raises(ValueError, match="manifest_aug.*build_rep_blend"):
-        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
-
-
-def test_blend_manifest_row_count_must_match_report(blend_root, tmp_path):
-    root = _blend_copy(blend_root, tmp_path)
-    p = root / "ffpp" / "manifest_aug_blend.parquet"
-    pd.read_parquet(p).iloc[:-1].to_parquet(p, index=False)  # builder chết giữa chừng / file bị sửa
-    with pytest.raises(ValueError, match="n_rep_after_blend_drop"):
-        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)
-
-
-def test_blend_report_missing_gives_clear_error(blend_root, tmp_path):
-    root = _blend_copy(blend_root, tmp_path)
-    (root / "ffpp" / "rep_blend_report.json").unlink()
-    with pytest.raises(FileNotFoundError, match="build_rep_blend"):
-        TrainList(root, "raw_rep_filt", 0, 0.5, 95, aug_manifest=BLEND)

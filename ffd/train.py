@@ -65,8 +65,16 @@ LOG_COLS = ["epoch", "step", "train_loss", "lr", "val_auc_frame", "val_bce",
             "frac_real", "frac_rep", "frac_jpeg", "seconds", "data_seconds", "val_seconds"]
 TOL = 1e-4
 SYNC_EVERY = 25    # trên CUDA chỉ đồng bộ kiểm NaN / cập nhật tqdm mỗi N bước thay vì chặn GPU mọi bước
-BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # 16/8/8 ở batch 32 (Arm 1+)
+BALANCED_QUOTA = {"real": 0.5, "fake": 0.25, "rep": 0.25}  # mặc định 16/8/8 ở batch 32
 BALANCED_RAW_QUOTA = {"real": 0.5, "fake": 0.5}  # 16/16 ở batch 32 (arm="raw", sampler="balanced")
+
+
+def balanced_quota(arm: str, rep_frac: float = 0.25) -> dict:
+    """Hạn ngạch nhóm trong mỗi batch cân bằng: real 50%, phần fake chia theo `rep_frac` (vd 0.125 -> 16/12/4)."""
+    if arm == "raw":
+        return dict(BALANCED_RAW_QUOTA)
+    rf = float(rep_frac)
+    return {"real": 0.5, "fake": round(0.5 - rf, 10), "rep": rf}
 
 
 def effective_eval_bs(cfg: TrainConfig, device=None) -> int:
@@ -386,8 +394,8 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
         check_arm_constants(cfg.arm, info, "không resume")
 
     ds = TrainList(cfg.data_root, cfg.arm, cfg.seed, cfg.p_jpeg, cfg.jpeg_q, cfg.rep_label, cfg.strong_aug,
-                   cfg.aug_manifest, with_mask=cfg.mask_loss,
-                   mask_grid=model.trunk.grid)  # tự gọi allow_read train/aug
+                   with_mask=cfg.mask_loss, mask_grid=model.trunk.grid,
+                   rep_label_min=cfg.rep_label_min, rep_label_area=cfg.rep_label_area)  # tự gọi allow_read train/aug
     val_bs = effective_eval_bs(cfg, device)
     if not resume:  # ghi sau khi dựng model (commit HF đã resolve) và TrainList (aug_stats)
         extra = {"model_commit": commit, "attn_implementation": model.trunk.attn_impl,
@@ -407,11 +415,11 @@ def train(cfg: TrainConfig, *, resume: bool = False, force: bool = False, vision
     if n == 0:
         raise ValueError("Tập train rỗng")
     if cfg.sampler == "balanced":
-        # Số batch/epoch = Arm 0 (raw + rep đã lọc; hoặc raw với arm="raw") để bước tối ưu, cosine, patience khớp
         groups = np.where(labels == 0, "real", np.where(sources == "rep", "rep", "fake"))
-        quota = BALANCED_RAW_QUOTA if cfg.arm == "raw" else BALANCED_QUOTA
+        quota = balanced_quota(cfg.arm, cfg.rep_frac)
+        n_epoch = ds.n_raw if cfg.match_raw_steps else len(ds)
         sampler = BalancedEpochBatchSampler(groups, cfg.batch_size, cfg.seed, quota,
-                                            math.ceil(ds.n_arm0 / cfg.batch_size))
+                                            math.ceil(n_epoch / cfg.batch_size))
     else:
         sampler = EpochBatchSampler(n, cfg.batch_size, cfg.seed)
     per_epoch = len(sampler)

@@ -51,27 +51,13 @@ def frames(data_root, dataset: Literal["ffpp", "celebdf"], split: str | None, ce
     return man.reset_index(drop=True)
 
 
-AUG_MANIFESTS = ("manifest_aug", "manifest_aug_blend")
-
-
-def aug_frames(data_root, manifest: str = "manifest_aug") -> pd.DataFrame:
-    """Ảnh tăng cường rep (chỉ video train, label 1 = FAKE). `mask_path` tuyệt đối như `path`.
-    `manifest` = "manifest_aug_blend" (Arm 2, do `preprocessing/build_rep_blend.py --write` sinh): thêm cột `soft`,
-    `weight`, `target` (nhãn/trọng số mềm cho từng rep); thiếu file -> FileNotFoundError nêu cách sinh.
+def aug_frames(data_root) -> pd.DataFrame:
+    """Ảnh tăng cường rep từ `manifest_aug.parquet` (chỉ video train, label 1 = FAKE). `mask_path` tuyệt đối như `path`.
 
     Manifest sinh trước 02/12/2026 còn dòng `kind == "seam"` (nhãn 0): các dòng đó bị bỏ ở đây, không bao giờ vào
     train. Kind lạ khác hoặc rep có label != 1 -> ValueError."""
-    if manifest not in AUG_MANIFESTS:
-        raise ValueError(f"manifest phải thuộc {AUG_MANIFESTS}, nhận {manifest!r}")
     root = ffpp_dir(data_root)
-    blend = manifest == "manifest_aug_blend"
-    try:
-        man = _read(root / f"{manifest}.parquet")
-    except FileNotFoundError as e:
-        if not blend:
-            raise
-        raise FileNotFoundError(f"{e}. Sinh bằng: python build_rep_blend.py <out_root> --write "
-                                "(trong preprocessing/; chạy --check rồi dry-run trước)") from e
+    man = _read(root / "manifest_aug.parquet")
     man = man[man.kind != "seam"]
     odd = sorted(set(man.kind.astype(str)) - {"rep"})
     if odd:
@@ -80,12 +66,7 @@ def aug_frames(data_root, manifest: str = "manifest_aug") -> pd.DataFrame:
     if bad.any():
         raise ValueError(f"manifest_aug: {int(bad.sum())} dòng rep có label != 1")
     cols = ["path", "label", "kind", "tid", "video_id", "frame_idx", "method", "r", "mask_frac_final", "mask_path"]
-    if blend:
-        cols += ["soft", "weight", "target"]
     out = man[cols].copy()
-    if blend and not (out.weight.between(0, 1).all() and (out.weight > 0).all()
-                      and out.target.between(0, 1).all() and (out.target > 0).all()):
-        raise ValueError("manifest_aug_blend: weight/target phải nằm trong (0, 1]")
     out["tid"] = out.tid.astype(str)
     out["path"] = out.path.map(lambda p: root / p)
     out["mask_path"] = out.mask_path.map(lambda p: root / p)
@@ -107,10 +88,9 @@ def _sha(path: Path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
-def data_hashes(data_root, aug_manifest: str = "manifest_aug", celebdf_name: str = "celebdf") -> dict:
-    """sha256 (hex) byte file của params.json và các manifest; file thiếu -> None. Khóa "aug" băm manifest rep mà
-    run đọc (`aug_manifest`: manifest_aug hoặc manifest_aug_blend)."""
+def data_hashes(data_root, celebdf_name: str = "celebdf") -> dict:
+    """sha256 (hex) byte file của params.json và các manifest; file thiếu -> None."""
     f, c = ffpp_dir(data_root), celebdf_dir(data_root, celebdf_name)
     return {"params_json_sha256": _sha(f / "params.json"),
-            "manifest_sha256": {"raw": _sha(f / "manifest_raw.parquet"), "aug": _sha(f / f"{aug_manifest}.parquet"),
+            "manifest_sha256": {"raw": _sha(f / "manifest_raw.parquet"), "aug": _sha(f / "manifest_aug.parquet"),
                                 "celebdf": _sha(c / "manifest.parquet")}}

@@ -134,37 +134,40 @@ def test_new_options_default_keep_old_hash(tmp_path):
             load_train_config(wr(tmp_path), bad)
 
 
-ARM_KEYS = {"sampler": "epoch", "rep_label": 1.0, "strong_aug": False, "aug_manifest": "manifest_aug",
+ARM_KEYS = {"sampler": "epoch", "rep_frac": 0.25, "match_raw_steps": False,
+            "rep_label": 1.0, "rep_label_min": None, "rep_label_area": 0.10, "strong_aug": False,
             "mask_loss": False, "lambda_seg": 0.3, "lr_ln": 2e-5, "p_stress": 0.0, "stress_k": 0.35}
 
 
 def test_new_keys_default_do_not_change_hash(tmp_path):
-    """Khóa arm 1-4 ở giá trị mặc định không đổi config_hash; config L14 hiện có giữ hash đã ghi (06/12/2026)."""
+    """Khóa arm ở giá trị mặc định không đổi config_hash; config L14 hiện có giữ hash đã ghi."""
     a = load_train_config(wr(tmp_path))
     b = load_train_config(wr(tmp_path), dict(ARM_KEYS))
     assert config_hash(a) == config_hash(b)
     root = Path(__file__).resolve().parents[1] / "backbones/clip_vit_l14/lora"
-    # config.yaml chỉ đổi arm (raw -> raw_rep_filt, 09/12/2026): đặt lại arm="raw" thì giữ hash cũ
     l14 = load_train_config(root / "config.yaml")
     assert config_hash(dataclasses.replace(l14, arm="raw")) == "b28cbdfdc1f8"
-    # Arm 1-4: bỏ feat_norm/select_metric khỏi YAML không đổi hash (trùng config_hash trong run_info.json đã train)
-    want = {"raw_rep_filt": "b515c790bd9b", "raw_rep_filt_blend": "a30408f11e0c",
-            "raw_rep_filt_mask": "d8236005cedc", "raw_rep_filt_stress": "3c91d712d09b"}
-    for n, h in want.items():
-        assert config_hash(load_train_config(root / f"{n}.yaml")) == h, n
+    assert config_hash(load_train_config(root / "raw_rep_filt.yaml")) == "b515c790bd9b"
+    assert config_hash(load_train_config(root / "raw.yaml")) == "a1031788ec1f"
 
 
 def test_new_key_changes_hash(tmp_path):
     base = config_hash(load_train_config(wr(tmp_path)))
-    for kv in ({"sampler": "balanced"}, {"rep_label": 0.9}, {"strong_aug": True}, {"mask_loss": True},
-               {"aug_manifest": "manifest_aug_blend"}, {"lambda_seg": 0.5}, {"lr_ln": 1e-5}, {"p_stress": 0.5},
+    for kv in ({"sampler": "balanced"}, {"rep_frac": 0.125}, {"match_raw_steps": True},
+               {"rep_label": 0.9}, {"rep_label_min": 0.7}, {"rep_label_area": 0.2},
+               {"strong_aug": True}, {"mask_loss": True},
+               {"lambda_seg": 0.5}, {"lr_ln": 1e-5}, {"p_stress": 0.5},
                {"stress_k": 0.5}, {"peft": "lora+ln"}):
         assert config_hash(load_train_config(wr(tmp_path), kv)) != base, kv
 
 
 def test_invalid_values_rejected(tmp_path):
-    bad = ({"sampler": "x"}, {"rep_label": 1.5}, {"rep_label": 0.0}, {"p_stress": 1.2}, {"p_stress": -0.1},
-           {"stress_k": 0}, {"stress_k": 1}, {"aug_manifest": "x"}, {"mask_loss": 1}, {"strong_aug": 1},
+    bad = ({"sampler": "x"}, {"rep_label": 1.5}, {"rep_label": 0.0},
+           {"rep_frac": 0.0}, {"rep_frac": 0.5}, {"rep_frac": -0.1}, {"match_raw_steps": 1},
+           {"rep_label_min": 0.0}, {"rep_label": 0.8, "rep_label_min": 0.9}, {"rep_label_min": True},
+           {"rep_label_area": 0.0}, {"rep_label_area": -0.1},
+           {"p_stress": 1.2}, {"p_stress": -0.1},
+           {"stress_k": 0}, {"stress_k": 1}, {"aug_manifest": "manifest_aug_blend"}, {"mask_loss": 1}, {"strong_aug": 1},
            {"strong_aug": "yes"}, {"lambda_seg": -1}, {"lr_ln": 0})
     for kv in bad:
         with pytest.raises(ValueError):
@@ -173,7 +176,7 @@ def test_invalid_values_rejected(tmp_path):
 
 
 def test_numeric_arm_keys_reject_strings_and_bools_with_valueerror(tmp_path):
-    for k in ("rep_label", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
+    for k in ("rep_label", "rep_frac", "rep_label_area", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
         for bad in ("0.5", True, None, [0.5]):
             with pytest.raises(ValueError, match=k):
                 load_train_config(wr(tmp_path), {k: bad})
@@ -191,12 +194,12 @@ def test_sampler_changes_hash_at_fixed_arm(tmp_path):
 
 # ---- Khóa đã gỡ 09/12/2026: feat_norm, select_metric, peft "ln", arm raw/raw_rep ----
 def test_removed_keys_default_values_accepted_and_dropped(tmp_path):
-    """Config/run_info cũ còn feat_norm: false / select_metric: auc vẫn đọc được; khóa bị bỏ, không vào TrainConfig."""
+    """Config/run_info cũ còn feat_norm/select_metric/aug_manifest mặc định vẫn đọc được; khóa bị bỏ, không vào TrainConfig."""
     from ffd.config import REMOVED_KEYS
-    assert REMOVED_KEYS == {"feat_norm": False, "select_metric": "auc"}
+    assert REMOVED_KEYS == {"feat_norm": False, "select_metric": "auc", "aug_manifest": "manifest_aug"}
     names = {f.name for f in dataclasses.fields(TrainConfig)}
     assert not names & set(REMOVED_KEYS)
-    c = load_train_config(wr(tmp_path, "data_root: x\nfeat_norm: false\nselect_metric: auc\n"))
+    c = load_train_config(wr(tmp_path, "data_root: x\nfeat_norm: false\nselect_metric: auc\naug_manifest: manifest_aug\n"))
     assert c == load_train_config(wr(tmp_path, "data_root: x\n"))
     for kv in ({"feat_norm": False}, {"select_metric": "auc"}):  # qua overrides (--set) cũng vậy
         assert load_train_config(wr(tmp_path, "data_root: x\n"), kv) == c, kv

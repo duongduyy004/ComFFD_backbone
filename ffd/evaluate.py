@@ -127,9 +127,10 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
             "batch_size": cfg.batch_size, "seed": cfg.seed,
             "lora": {"r": cfg.lora_r, "alpha": cfg.lora_alpha, "targets": list(cfg.lora_targets)},
             "peft": cfg.peft,
-            # khóa Arm 1-4: Arm 0-4 cùng arm "raw_rep_filt", chỉ các khóa này phân biệt được chúng trong result.json
-            "sampler": cfg.sampler, "rep_label": cfg.rep_label, "strong_aug": cfg.strong_aug,
-            "aug_manifest": cfg.aug_manifest, "mask_loss": cfg.mask_loss, "lambda_seg": cfg.lambda_seg,
+            # khóa Arm 1-4 và tinh chỉnh raw_rep: phân biệt các biến thể trong result.json
+            "sampler": cfg.sampler, "rep_frac": cfg.rep_frac, "match_raw_steps": cfg.match_raw_steps,
+            "rep_label": cfg.rep_label, "rep_label_min": cfg.rep_label_min, "rep_label_area": cfg.rep_label_area,
+            "strong_aug": cfg.strong_aug, "mask_loss": cfg.mask_loss, "lambda_seg": cfg.lambda_seg,
             "lr_ln": cfg.lr_ln, "p_stress": cfg.p_stress, "stress_k": cfg.stress_k,
             "params_json_sha256": rec.get("params_json_sha256"),
             "manifest_sha256": {k: rec_man.get(k) for k in ("raw", "aug")},

@@ -13,11 +13,11 @@ from typing import Literal
 
 import yaml
 
-# Arm 0-5 (CompFFD/ablation_arms_design.md) đều trên tập raw_rep_filt: raw train + rep đã lọc theo `data/augfilter.py`
-# (r >= 0.75, mask_frac_final >= median rep); Arm 1-4 khác nhau ở các khóa sampler/rep_label/strong_aug/aug_manifest/
-# mask_loss/peft/p_stress, Arm 5 là hậu xử lý (`ffd.calib`). Đối chứng (raw.yaml, raw_rep.yaml; balanced + StrongAug):
-# `raw` = chỉ raw train, `raw_rep` = raw + mọi rep không lọc. Peft "ln" thuần, feat_norm, select_metric "bce" đã gỡ
-# ngày 09/12/2026.
+# Arm 0-5 (CompFFD/ablation_arms_design.md): `raw_rep_filt` = raw train + rep đã lọc theo `data/augfilter.py`
+# (r >= 0.75, mask_frac_final >= median rep); các biến thể khác nhau ở sampler/rep_label/strong_aug/mask_loss/peft/
+# p_stress, Arm 5 là hậu xử lý (`ffd.calib`). Đối chứng (raw.yaml, raw_rep.yaml; balanced + StrongAug):
+# `raw` = chỉ raw train, `raw_rep` = raw + mọi rep không lọc (hỗ trợ rep_frac, match_raw_steps, nhãn mềm theo diện tích).
+# Peft "ln" thuần, feat_norm, select_metric "bce" đã gỡ 09/12/2026; aug_manifest (rep_blend) đã gỡ 20/12/2026.
 ARMS = ("raw", "raw_rep", "raw_rep_filt")
 AUG_ARMS = ("raw_rep", "raw_rep_filt")  # đọc manifest_aug
 FILTER_ARMS = ("raw_rep_filt",)  # lọc rep trước khi train
@@ -27,19 +27,15 @@ _TUPLE_FIELDS = ("lora_targets", "tap_layers", "image_mean", "image_std")
 # chỉ đổi bộ nhớ/tốc độ (16/11). compile, eval_batch_size (08/12/2026): khóa tốc độ; cùng phép toán nhưng thứ tự làm
 # tròn bf16 có thể khác ở mức sai số số học (không bằng từng bit), ghi vào run_info.
 _HASH_SKIP = ("data_root", "ckpt_root", "num_workers", "grad_checkpointing", "run_name", "compile", "eval_batch_size")
-# Khóa thêm ngày 03/12/2026 (chống overfit FF++). Bằng giá trị mặc định thì không vào hash, để config_hash của mọi run
-# train trước đó (không có các khóa này) giữ nguyên.
-# Khóa arm 1-4 (06/12/2026, CompFFD/ablation_arms_design.md) cũng theo quy tắc này.
-# feat_norm, select_metric đã gỡ khỏi TrainConfig: ở giá trị mặc định chúng vốn không vào hash, nên config_hash của run
-# cũ giữ nguyên.
+# Khóa thêm sau khi có run đầu tiên: bằng giá trị mặc định thì không vào hash, để config_hash của mọi run cũ giữ nguyên.
 NEW_DEFAULTS = {"peft": "lora",
-                "sampler": "epoch", "rep_label": 1.0, "strong_aug": False, "aug_manifest": "manifest_aug",
+                "sampler": "epoch", "rep_label": 1.0, "strong_aug": False,
+                "rep_frac": 0.25, "match_raw_steps": False, "rep_label_min": None, "rep_label_area": 0.10,
                 "mask_loss": False, "lambda_seg": 0.3, "lr_ln": 2e-5, "p_stress": 0.0, "stress_k": 0.35}
 PEFTS = ("lora", "lora+ln")
 SAMPLERS = ("epoch", "balanced")
-AUG_MANIFESTS = ("manifest_aug", "manifest_aug_blend")
-# Khóa đã gỡ (09/12/2026) -> giá trị duy nhất còn được chấp nhận khi đọc config/run_info cũ (khóa bị bỏ đi).
-REMOVED_KEYS = {"feat_norm": False, "select_metric": "auc"}
+# Khóa đã gỡ -> giá trị duy nhất còn được chấp nhận khi đọc config/run_info cũ (khóa bị bỏ đi).
+REMOVED_KEYS = {"feat_norm": False, "select_metric": "auc", "aug_manifest": "manifest_aug"}
 
 
 @dataclass(frozen=True)
@@ -72,12 +68,16 @@ class TrainConfig:
     patience: int = 5
     p_jpeg: float = 0.5
     jpeg_q: int = 95
-    # Arm 1-4 (06/12/2026): sampler cân bằng 16/8/8, nhãn mềm rep, StrongAug, manifest rep_blend, đầu mask patch,
-    # LoRA+LN (lr_ln riêng), Selective Patch Stress. Mặc định = hành vi Arm 0.
+    # Arm 1-4: sampler cân bằng (mặc định 16/8/8; đổi tỉ lệ rep qua rep_frac, khớp số step với raw qua match_raw_steps),
+    # nhãn mềm rep (cố định rep_label hoặc co giãn theo diện tích ghép [rep_label_min, rep_label]), StrongAug, đầu mask
+    # patch, LoRA+LN (lr_ln riêng), Selective Patch Stress. Mặc định = hành vi Arm 0.
     sampler: str = "epoch"  # "epoch" | "balanced"
+    rep_frac: float = 0.25  # tỉ lệ rep trong batch khi sampler="balanced" (0.25 -> 16/8/8; 0.125 -> 16/12/4 ở bs=32)
+    match_raw_steps: bool = False  # True -> số batch/epoch = ceil(n_raw / batch_size), khớp 1-đối-1 với arm raw
     rep_label: float = 1.0
+    rep_label_min: float | None = None  # None -> nhãn phẳng rep_label; số -> nhãn mềm theo mask_frac_final
+    rep_label_area: float = 0.10  # mốc mask_frac_final đạt đủ rep_label khi bật rep_label_min
     strong_aug: bool = False
-    aug_manifest: str = "manifest_aug"  # "manifest_aug" | "manifest_aug_blend"
     mask_loss: bool = False
     lambda_seg: float = 0.3
     lr_ln: float = 2e-5
@@ -133,17 +133,24 @@ def load_train_config(path, overrides: dict | None = None) -> TrainConfig:
         raise ValueError(f"peft phải thuộc {PEFTS}, nhận {cfg.peft!r}")
     if cfg.sampler not in SAMPLERS:
         raise ValueError(f"sampler phải thuộc {SAMPLERS}, nhận {cfg.sampler!r}")
-    if cfg.aug_manifest not in AUG_MANIFESTS:
-        raise ValueError(f"aug_manifest phải thuộc {AUG_MANIFESTS}, nhận {cfg.aug_manifest!r}")
-    for k in ("strong_aug", "mask_loss", "compile"):
+    for k in ("strong_aug", "mask_loss", "compile", "match_raw_steps"):
         if type(getattr(cfg, k)) is not bool:
             raise ValueError(f"{k} phải là true/false, nhận {getattr(cfg, k)!r}")
-    for k in ("rep_label", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
+    for k in ("rep_label", "rep_frac", "rep_label_area", "p_stress", "stress_k", "lambda_seg", "lr_ln"):
         v = getattr(cfg, k)
         if isinstance(v, bool) or not isinstance(v, (int, float)):  # chuỗi/bool không được so sánh khoảng giá trị
             raise ValueError(f"{k} phải là số, nhận {v!r}")
     if not 0.0 < cfg.rep_label <= 1.0:
         raise ValueError(f"rep_label phải nằm trong (0, 1], nhận {cfg.rep_label}")
+    if not 0.0 < cfg.rep_frac < 0.5:
+        raise ValueError(f"rep_frac phải nằm trong (0, 0.5), nhận {cfg.rep_frac}")
+    if cfg.rep_label_min is not None:
+        if isinstance(cfg.rep_label_min, bool) or not isinstance(cfg.rep_label_min, (int, float)):
+            raise ValueError(f"rep_label_min phải là số hoặc null, nhận {cfg.rep_label_min!r}")
+        if not 0.0 < cfg.rep_label_min <= cfg.rep_label:
+            raise ValueError(f"rep_label_min phải nằm trong (0, rep_label], nhận {cfg.rep_label_min}")
+    if cfg.rep_label_area <= 0:
+        raise ValueError(f"rep_label_area phải > 0, nhận {cfg.rep_label_area}")
     if not 0.0 <= cfg.p_stress <= 1.0:
         raise ValueError(f"p_stress phải nằm trong [0, 1], nhận {cfg.p_stress}")
     if not 0.0 < cfg.stress_k < 1.0:

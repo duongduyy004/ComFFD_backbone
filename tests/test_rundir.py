@@ -76,20 +76,12 @@ def test_write_run_info(tmp_path, data_root):
     assert [p.name for p in (tmp_path / "r").iterdir()] == ["run_info.json"]
 
 
-def test_run_info_hashes_blend_manifest(tmp_path):
-    from synth_ffpp import make_data_root
-
-    root = make_data_root(tmp_path / "d", blend=True)
-    base = write_hash(tmp_path / "a", cfg(tmp_path, data_root=root, arm="raw_rep_filt"))
-    blend = write_hash(tmp_path / "b", cfg(tmp_path, data_root=root, arm="raw_rep_filt", aug_manifest="manifest_aug_blend"))
+def test_run_info_hashes_aug_manifest(tmp_path, data_root):
     import hashlib
-    assert blend == hashlib.sha256((root / "ffpp" / "manifest_aug_blend.parquet").read_bytes()).hexdigest()
-    assert base == hashlib.sha256((root / "ffpp" / "manifest_aug.parquet").read_bytes()).hexdigest() != blend
 
-
-def write_hash(d, c):
-    write_run_info(d, c, {})
-    return json.loads((d / "run_info.json").read_text(encoding="utf-8"))["data_hashes"]["manifest_sha256"]["aug"]
+    write_run_info(tmp_path / "a", cfg(tmp_path, data_root=data_root, arm="raw_rep"), {})
+    got = json.loads((tmp_path / "a/run_info.json").read_text(encoding="utf-8"))["data_hashes"]["manifest_sha256"]["aug"]
+    assert got == hashlib.sha256((data_root / "ffpp" / "manifest_aug.parquet").read_bytes()).hexdigest()
 
 
 def test_result_calib_is_stale_and_cleared_by_force(tmp_path):
