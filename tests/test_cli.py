@@ -103,55 +103,24 @@ def test_eval_rejects_bad_datasets(tmp_path):
     assert r.returncode != 0 and "bogus" in r.stderr and "Traceback" not in r.stderr
 
 
-# ---- Arm 1-5: YAML và lệnh chạy (đã gỡ Arm 2 rep_blend 20/12/2026) ----
-ARM_YAMLS = ["raw_rep_filt", "raw_rep_filt_mask", "raw_rep_filt_stress"]
-INTRODUCES = {  # khóa mỗi arm được phép đổi so với arm liền trước (ngoài run_name) và khóa bắt buộc phải đổi
-    "raw_rep_filt": ({"arm", "sampler", "rep_label", "strong_aug"}, {"sampler", "rep_label", "strong_aug"}),
-    "raw_rep_filt_mask": ({"mask_loss", "lambda_seg"}, {"mask_loss"}),
-    "raw_rep_filt_stress": ({"peft", "lr_ln", "p_stress", "stress_k"}, {"peft", "p_stress"}),
-}
-
-
-def _arm_cfgs():
-    import dataclasses
-    from pathlib import Path
-
-    from ffd.config import load_train_config
-
-    root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
-    arm0 = load_train_config(root / "config.yaml", {"arm": "raw_rep_filt"})  # Arm 0 = config L14 + arm raw_rep_filt
-    return root, [arm0] + [load_train_config(root / f"{n}.yaml") for n in ARM_YAMLS], dataclasses
-
-
-def test_all_arm_yamls_load_and_chain():
-    from ffd.config import config_hash
-
-    root, cfgs, dc = _arm_cfgs()
-    for prev, cur, name in zip(cfgs, cfgs[1:], ARM_YAMLS):
-        a, b = dc.asdict(prev), dc.asdict(cur)
-        diff = {k for k in b if a[k] != b[k]} - {"run_name"}
-        allowed, required = INTRODUCES[name]
-        assert required <= diff <= allowed, (name, sorted(diff))
-        assert cur.run_name == name and cur.arm == "raw_rep_filt"
-    assert len({config_hash(c) for c in cfgs}) == len(cfgs)
-    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", *ARM_YAMLS}
-
-
-def test_strong_aug_baseline_yamls_load():
+# ---- YAML 2 arm chính (raw, raw_rep; các arm cũ raw_rep_filt* đã gỡ 21/12/2026) ----
+def test_l14_arm_yamls_only_raw_and_raw_rep():
     from pathlib import Path
 
     from ffd.config import config_hash, load_train_config
 
     root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
+    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep"}
+
     raw = load_train_config(root / "raw.yaml")
     rep = load_train_config(root / "raw_rep.yaml")
     assert raw.run_name == "raw" and raw.arm == "raw" and raw.sampler == "balanced" and raw.strong_aug is True
     assert rep.run_name == "raw_rep" and rep.arm == "raw_rep" and rep.sampler == "balanced" and rep.strong_aug is True
-    assert rep.rep_frac == 0.125 and rep.match_raw_steps is True
-    assert rep.rep_label == 0.9 and rep.rep_label_min == 0.7 and rep.rep_label_area == 0.10
+    assert rep.rep_frac == 0.25 and rep.match_raw_steps is True
+    assert rep.rep_label == 0.9 and rep.rep_label_min is None
+    assert rep.mask_loss is False and rep.p_stress == 0.0 and rep.peft == "lora"
     assert config_hash(raw) == "a1031788ec1f"
-    arm1 = load_train_config(root / "raw_rep_filt.yaml")
-    assert len({config_hash(c) for c in (raw, rep, arm1)}) == 3
+    assert config_hash(raw) != config_hash(rep)
 
 
 def test_readme_lists_arm_commands():
@@ -160,9 +129,10 @@ def test_readme_lists_arm_commands():
 
     text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     assert "| YAML (`backbones/clip_vit_l14/lora/`) |" in text
-    for n in ARM_YAMLS:
-        assert re.search(rf"^\| \d \| `{n}\.yaml` \|", text, re.M), n
-    assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml" in text
+    assert "| `raw` | `raw.yaml` |" in text
+    assert "| `raw_rep` | `raw_rep.yaml` |" in text
+    assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw.yaml" in text
+    assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml" in text
     assert re.search(r"ffd\.cli eval +--run", text)
     assert "ffd.cli calib --run" in text
     assert "build_rep_blend.py" not in text

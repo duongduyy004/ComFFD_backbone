@@ -147,7 +147,6 @@ def test_new_keys_default_do_not_change_hash(tmp_path):
     root = Path(__file__).resolve().parents[1] / "backbones/clip_vit_l14/lora"
     l14 = load_train_config(root / "config.yaml")
     assert config_hash(dataclasses.replace(l14, arm="raw")) == "b28cbdfdc1f8"
-    assert config_hash(load_train_config(root / "raw_rep_filt.yaml")) == "b515c790bd9b"
     assert config_hash(load_train_config(root / "raw.yaml")) == "a1031788ec1f"
 
 

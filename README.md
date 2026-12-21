@@ -42,11 +42,10 @@ python -c "import torch, transformers, cv2; print(torch.__version__, torch.cuda.
 
 ```
 backbones/
-  clip_vit_l14/          openai/clip-vit-large-patch14 (dùng cho Arm 0–5)
+  clip_vit_l14/          openai/clip-vit-large-patch14
     lora/
       config.yaml                 config gốc (backbone + train + máy)
-      raw.yaml, raw_rep.yaml      đối chứng (balanced + StrongAug)
-      raw_rep_filt*.yaml          một YAML mỗi arm, xem bảng dưới
+      raw.yaml, raw_rep.yaml      2 arm chính (balanced + StrongAug), xem bảng dưới
       checkpoints/                ckpt_root (nội dung không lên git)
   clip_vit_b16/lora/     ViT-B/16 (chỉ để thử nhanh)
 ```
@@ -55,16 +54,11 @@ Lệnh chạy từ thư mục `detector/`; `ckpt_root` tương đối với `det
 preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm `--set data_root=...`. Mọi khóa đổi được tạm thời bằng
 `--set k=v`; khóa lạ báo lỗi.
 
-| Arm | YAML (`backbones/clip_vit_l14/lora/`) | Khóa mới so với arm trước |
+| Arm | YAML (`backbones/clip_vit_l14/lora/`) | Cấu hình chính |
 |---|---|---|
-| đối chứng | `raw.yaml` | `arm: raw`, `sampler: balanced` (16/16), `strong_aug: true` |
-| đối chứng | `raw_rep.yaml` | `arm: raw_rep` (mọi rep), `sampler: balanced` (`rep_frac: 0.125` -> 16/12/4, `match_raw_steps: true`), nhãn mềm theo diện tích `[0.7, 0.9]`, `strong_aug: true` |
-| 1 | `raw_rep_filt.yaml` | `sampler: balanced` (batch 16/8/8), `rep_label: 0.9`, `strong_aug: true` |
-| 3 | `raw_rep_filt_mask.yaml` | `mask_loss: true`, `lambda_seg: 0.3` (đầu mask patch, bỏ khi inference) |
-| 4 | `raw_rep_filt_stress.yaml` | `peft: lora+ln`, `lr_ln: 2e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
-| 5 | (không có YAML) | `calib`: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
-
-Arm 0 (mốc) = `config.yaml` (`arm: raw_rep_filt`, sampler `epoch`, nhãn cứng, không StrongAug).
+| `raw` | `raw.yaml` | `arm: raw`, `sampler: balanced` (16 Real / 16 Fake), `strong_aug: true` |
+| `raw_rep` | `raw_rep.yaml` | `arm: raw_rep`, `sampler: balanced` (`rep_frac: 0.25` -> 16/8/8, `match_raw_steps: true`), `rep_label: 0.9` (`rep_label_min: null`), `strong_aug: true` |
+| `calib` | (không có YAML) | Hậu xử lý: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
 
 Tham số train chung: `lr: 1.0e-4`, `max_epochs: 15`, `patience: 3`, `batch_size: 32`, LoRA r16/alpha16 trên `q_proj`,
 `v_proj`, `warmup_frac: 0.05`, `p_jpeg: 0.5` (bị bỏ qua khi `strong_aug: true`). Best epoch theo AUC frame FF++ val
@@ -107,7 +101,8 @@ PowerShell, thư mục `detector/`, đã activate `.venv`; `$cfg` = YAML của a
    ```
 3. **train** từng arm. Lệnh tự chạy `eval` sau khi train xong; thêm `--no-eval` nếu chỉ muốn train.
    ```powershell
-   python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml [--resume | --force] [--no-eval]
+   python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw.yaml [--resume | --force] [--no-eval]
+   python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml [--resume | --force] [--no-eval]
    python -m ffd.cli eval  --run backbones/clip_vit_l14/lora/checkpoints/<run_name> [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]
    ```
 5. **calib** (Arm 5, không cần GPU). Cần `scores_val.parquet`, ghi `result_calib.json`. T và τ* chỉ fit trên FF++ val;

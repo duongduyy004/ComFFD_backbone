@@ -13,3 +13,4 @@ backbones/*/checkpoints/*
 backbones/*/*/checkpoints/*
 !backbones/*/*/checkpoints/.gitkeep
 /hf_cache/
+/analyze/*
