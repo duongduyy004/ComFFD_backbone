@@ -44,9 +44,9 @@ python -c "import torch, transformers, cv2; print(torch.__version__, torch.cuda.
 backbones/
   clip_vit_l14/          openai/clip-vit-large-patch14
     lora/
-      config.yaml                 config gốc (backbone + train + máy)
-      raw.yaml, raw_rep.yaml      2 arm chính (balanced + StrongAug), xem bảng dưới
-      checkpoints/                ckpt_root (nội dung không lên git)
+      config.yaml                             config gốc (backbone + train + máy)
+      raw.yaml, raw_rep.yaml, raw_rep_filt.yaml   3 arm chính (balanced + StrongAug), xem bảng dưới
+      checkpoints/                            ckpt_root (nội dung không lên git)
   clip_vit_b16/lora/     ViT-B/16 (chỉ để thử nhanh)
 ```
 
@@ -58,6 +58,7 @@ preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm `--set da
 |---|---|---|
 | `raw` | `raw.yaml` | `arm: raw`, `sampler: balanced` (16 Real / 16 Fake), `strong_aug: true` |
 | `raw_rep` | `raw_rep.yaml` | `arm: raw_rep`, `sampler: balanced` (`rep_frac: 0.25` -> 16/8/8, `match_raw_steps: true`), `rep_label: 0.9` (`rep_label_min: null`), `strong_aug: true` |
+| `raw_rep_filt` | `raw_rep_filt.yaml` | `arm: raw_rep_filt` (lọc `r >= 0.75`, `mask_frac_final >= median`), `sampler: balanced` (16/8/8, `match_raw_steps: true`), `rep_label: 0.9`, `strong_aug: true` |
 | `calib` | (không có YAML) | Hậu xử lý: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
 
 Tham số train chung: `lr: 1.0e-4`, `max_epochs: 15`, `patience: 3`, `batch_size: 32`, LoRA r16/alpha16 trên `q_proj`,
@@ -103,6 +104,7 @@ PowerShell, thư mục `detector/`, đã activate `.venv`; `$cfg` = YAML của a
    ```powershell
    python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw.yaml [--resume | --force] [--no-eval]
    python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml [--resume | --force] [--no-eval]
+   python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml [--resume | --force] [--no-eval]
    python -m ffd.cli eval  --run backbones/clip_vit_l14/lora/checkpoints/<run_name> [--datasets val,ffpp_test,celebdf] [--force] [--data-root <data_root trên máy này>]
    ```
 5. **calib** (Arm 5, không cần GPU). Cần `scores_val.parquet`, ghi `result_calib.json`. T và τ* chỉ fit trên FF++ val;

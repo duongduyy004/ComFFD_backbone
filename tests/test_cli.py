@@ -103,24 +103,26 @@ def test_eval_rejects_bad_datasets(tmp_path):
     assert r.returncode != 0 and "bogus" in r.stderr and "Traceback" not in r.stderr
 
 
-# ---- YAML 2 arm chính (raw, raw_rep; các arm cũ raw_rep_filt* đã gỡ 21/12/2026) ----
-def test_l14_arm_yamls_only_raw_and_raw_rep():
+# ---- YAML 3 arm chính (raw, raw_rep, raw_rep_filt; bỏ mask/stress/blend) ----
+def test_l14_arm_yamls_load():
     from pathlib import Path
 
     from ffd.config import config_hash, load_train_config
 
     root = Path(__file__).resolve().parents[1] / "backbones" / "clip_vit_l14" / "lora"
-    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep"}
+    assert {p.stem for p in root.glob("*.yaml")} == {"config", "raw", "raw_rep", "raw_rep_filt"}
 
     raw = load_train_config(root / "raw.yaml")
     rep = load_train_config(root / "raw_rep.yaml")
+    filt = load_train_config(root / "raw_rep_filt.yaml")
     assert raw.run_name == "raw" and raw.arm == "raw" and raw.sampler == "balanced" and raw.strong_aug is True
-    assert rep.run_name == "raw_rep" and rep.arm == "raw_rep" and rep.sampler == "balanced" and rep.strong_aug is True
-    assert rep.rep_frac == 0.25 and rep.match_raw_steps is True
-    assert rep.rep_label == 0.9 and rep.rep_label_min is None
-    assert rep.mask_loss is False and rep.p_stress == 0.0 and rep.peft == "lora"
+    for c, arm in ((rep, "raw_rep"), (filt, "raw_rep_filt")):
+        assert c.run_name == arm and c.arm == arm and c.sampler == "balanced" and c.strong_aug is True
+        assert c.rep_frac == 0.25 and c.match_raw_steps is True
+        assert c.rep_label == 0.9 and c.rep_label_min is None
+        assert c.mask_loss is False and c.p_stress == 0.0 and c.peft == "lora"
     assert config_hash(raw) == "a1031788ec1f"
-    assert config_hash(raw) != config_hash(rep)
+    assert len({config_hash(c) for c in (raw, rep, filt)}) == 3
 
 
 def test_readme_lists_arm_commands():
@@ -131,8 +133,10 @@ def test_readme_lists_arm_commands():
     assert "| YAML (`backbones/clip_vit_l14/lora/`) |" in text
     assert "| `raw` | `raw.yaml` |" in text
     assert "| `raw_rep` | `raw_rep.yaml` |" in text
+    assert "| `raw_rep_filt` | `raw_rep_filt.yaml` |" in text
     assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw.yaml" in text
     assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml" in text
+    assert "ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep_filt.yaml" in text
     assert re.search(r"ffd\.cli eval +--run", text)
     assert "ffd.cli calib --run" in text
     assert "build_rep_blend.py" not in text
