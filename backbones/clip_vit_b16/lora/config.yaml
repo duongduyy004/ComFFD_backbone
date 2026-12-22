@@ -1,6 +1,6 @@
 # CLIP ViT-B/16, fine-tune LoRA. Chạy mọi lệnh từ thư mục detector/: --config backbones/clip_vit_b16/lora/config.yaml
 # Lần train hiện tại (03/12/2026): LoRA q,v, `main` train hai arm raw và raw_rep trên dữ liệu v2 đã bổ sung đủ rep
-# (preprocessing/rebuild_aug_v2.py: 94 402 rep). Khóa vào hash giữ đúng như run B16 v2 (config_hash 5a15b889d0bf),
+# (rebuild_aug_v2.py, tag preprocessing_v2_monolith: 94 402 rep). Khóa vào hash giữ đúng như run B16 v2 (config_hash 5a15b889d0bf),
 # nên kết quả so trực tiếp được với v2; khác biệt duy nhất là tập rep.
 data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_b16/lora/checkpoints # run nằm ở ckpt_root/<run_name>. Run B16 v2 cũ ở backbones/clip_vit_b16/checkpoints
