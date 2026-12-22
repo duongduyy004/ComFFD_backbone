@@ -1,10 +1,10 @@
-"""Test ffd.check_v2 trên data_root TỔNG HỢP (MINH HỌA): giá trị chuẩn được thay bằng giá trị của data_root đó."""
+"""Test ffd.check_data trên data_root TỔNG HỢP (MINH HỌA): giá trị chuẩn được thay bằng giá trị của data_root đó."""
 import shutil
 
 import pandas as pd
 import pytest
 
-from ffd import check_v2 as C
+from ffd import check_data as C
 from ffd.data import ffpp
 from ffd.data.augfilter import filter_aug
 
@@ -29,8 +29,8 @@ def root(data_root, tmp_path, monkeypatch):
 
 
 def test_match_is_empty(root):
-    assert C.check_v2(root) == []
-    assert C.check_v2(root, content=True) == []
+    assert C.check_data(root) == []
+    assert C.check_data(root, content=True) == []
 
 
 @pytest.mark.parametrize("rel,name", [("ffpp/params.json", "params.json"), ("ffpp/manifest_raw.parquet", "manifest_raw"),
@@ -38,10 +38,10 @@ def test_match_is_empty(root):
 def test_one_changed_or_missing_file_gives_one_error(root, rel, name):
     p = root / rel
     p.write_bytes(p.read_bytes() + b"x")
-    errs = C.check_v2(root)
+    errs = C.check_data(root)
     assert len(errs) == 1 and name in errs[0]
     p.unlink()
-    errs = C.check_v2(root)
+    errs = C.check_data(root)
     assert len(errs) == 1 and name in errs[0] and "thiếu" in errs[0]
 
 
@@ -49,20 +49,20 @@ def test_content_ignores_bytes_but_catches_changes(root):
     p = root / "ffpp/manifest_raw.parquet"
     d = pd.read_parquet(p)
     d.sample(frac=1, random_state=0).to_parquet(p, compression="gzip")  # cùng nội dung, khác byte
-    assert len(C.check_v2(root)) == 1 and C.check_v2(root, content=True) == []
+    assert len(C.check_data(root)) == 1 and C.check_data(root, content=True) == []
     d[d.index != d.index[d.split == "val"][0]].to_parquet(p)
-    errs = C.check_v2(root, content=True)
+    errs = C.check_data(root, content=True)
     assert len(errs) == 1 and "val" in errs[0]
     a = root / "ffpp/manifest_aug.parquet"
     m = pd.read_parquet(a)
     m[m.index != m.index[m.kind == "rep"][0]].to_parquet(a)
-    assert any("rep" in e for e in C.check_v2(root, content=True))
+    assert any("rep" in e for e in C.check_data(root, content=True))
 
 
 def test_content_missing_file_is_error_not_crash(root):
     (root / "ffpp/manifest_aug.parquet").unlink()
     (root / "celebdf/manifest.parquet").unlink()
-    assert len(C.check_v2(root, content=True)) == 2
+    assert len(C.check_data(root, content=True)) == 2
 
 
 def test_celebdf_name_and_exit_code(root, capsys):

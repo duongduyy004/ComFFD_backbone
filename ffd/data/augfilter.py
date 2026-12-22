@@ -1,5 +1,5 @@
 """Lọc rep yếu cho arm `raw_rep_filt` (hàm thuần, xác định, không đọc đĩa). Port từ `augfilter.py` của tag detector_v1
-(v1 lọc cả rep và seam, rồi cân bằng seam; v2 chỉ có rep nên không còn seam và không cân bằng).
+(chỉ có rep, không cân bằng).
 
 Lọc: giữ dòng rep có r >= FILTER_MIN_R và mask_frac_final >= tau_m, tau_m = median mask_frac_final của MỌI dòng rep
 chưa lọc (toàn cục). Hằng số gắn arm, không phải khóa TrainConfig; ghi vào run_info.json (`arm_constants`).

@@ -1,4 +1,4 @@
-"""Test config v2. Trạng thái: chưa chạy thử trên GPU (test CPU)."""
+"""Test config. Trạng thái: chưa chạy thử trên GPU (test CPU)."""
 import dataclasses
 from pathlib import Path
 
@@ -111,7 +111,7 @@ def test_backbone_folders_valid():
     assert len(hashes) == n  # cấu hình khác -> config_hash khác
     lora = load_train_config(root / "backbones/clip_vit_b16/lora/config.yaml")
     assert lora.model_name == "openai/clip-vit-base-patch16" and lora.model_class == "CLIPVisionModel"
-    # Chỉ khóa arm đổi (raw -> raw_rep_filt, 09/12/2026); đặt lại arm="raw" thì trùng hash run B16 v2
+    # Chỉ khóa arm đổi (raw -> raw_rep_filt, 09/12/2026); đặt lại arm="raw" thì trùng hash run B16
     assert config_hash(dataclasses.replace(lora, arm="raw")) == "5a15b889d0bf"
     assert not (root / "backbones/clip_vit_b16/ln").exists()  # LN-tuning thuần đã gỡ 09/12/2026
 
@@ -230,8 +230,8 @@ def test_drop_removed_keys_does_not_mutate_input():
 
 @pytest.mark.parametrize("arm,want", [("raw", "a1031788ec1f"), ("raw_rep", "f165a0967345"),
                                       ("raw_rep_filt", "b515c790bd9b")])
-def test_arm_yaml_matches_v2_run(arm, want):
-    """YAML 3 arm phải ra đúng config_hash của run v2 (CompFFD/ket_qua_chinh_v2_2026-12-22.md)."""
+def test_arm_yaml_matches_main_run(arm, want):
+    """YAML 3 arm phải ra đúng config_hash của run chính."""
     cfg = load_train_config(Path(__file__).resolve().parents[1] / f"backbones/clip_vit_l14/lora/{arm}.yaml")
     assert config_hash(cfg) == want
     assert str(cfg.data_root).endswith("preprocessing_v2")

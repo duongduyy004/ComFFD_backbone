@@ -1,9 +1,9 @@
 """Sinh data_root TỔNG HỢP (MINH HỌA, không phải FF++/Celeb-DF thật) đúng hợp đồng dữ liệu của preprocessing (ffpp_raw.py, ffpp_rep.py, celebdf.py):
 <root>/ffpp/{raw/..jpg, aug/train/rep/..jpg (+ mask .png), manifest_raw.parquet, manifest_aug.parquet, drops.parquet,
-params.json}, <root>/celebdf/{test/..jpg, manifest.parquet, drops.parquet}. Như preprocessing v2: ảnh JPEG q95 4:4:4
+params.json}, <root>/celebdf/{test/..jpg, manifest.parquet, drops.parquet}. Như preprocessing: ảnh JPEG q95 4:4:4
 ở kích thước crop gốc, không vuông, khác nhau theo target (`w`, `h` trong manifest); mask PNG cùng kích thước với ảnh.
 Ít entropy. Không import preprocessing.
-`legacy_seam=True` (mặc định) mô phỏng manifest_aug v2 đang có trên đĩa: còn dòng `seam` (nhãn 0), sinh trước khi
+`legacy_seam=True` (mặc định) mô phỏng manifest_aug đang có trên đĩa: còn dòng `seam` (nhãn 0), sinh trước khi
 seam bị bỏ (02/12/2026). Detector phải bỏ qua các dòng đó; `legacy_seam=False` = manifest mới, chỉ có rep.
 """
 from __future__ import annotations
@@ -49,7 +49,7 @@ def _img(rng, fake: bool, hw) -> np.ndarray:
 
 
 def _write(path: Path, img: np.ndarray) -> None:
-    """Ảnh màu -> JPEG q95 4:4:4; mask 1 kênh -> PNG (như save_img / save_mask của preprocessing v2)."""
+    """Ảnh màu -> JPEG q95 4:4:4; mask 1 kênh -> PNG (như save_img / save_mask của preprocessing)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix == ".jpg":
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, JPEG_Q, cv2.IMWRITE_JPEG_SAMPLING_FACTOR,

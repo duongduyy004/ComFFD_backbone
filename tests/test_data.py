@@ -1,4 +1,4 @@
-"""Test hợp đồng dữ liệu (preprocessing v2: JPEG kích thước gốc), TrainList cố định, transform resize về 224.
+"""Test hợp đồng dữ liệu (JPEG kích thước gốc), TrainList cố định, transform resize về 224.
 Dữ liệu MINH HỌA (synth_ffpp)."""
 import shutil
 import sys
@@ -94,8 +94,8 @@ def test_trainlist_rejects_non_train_aug(data_root, tmp_path):
         TrainList(root, "raw_rep_filt", 0, 0.5, 95)
 
 
-def test_synth_matches_v2_contract(data_root):
-    """Dữ liệu tổng hợp đúng hợp đồng v2: ảnh .jpg không vuông, w/h trong manifest khớp file, mask cùng kích thước."""
+def test_synth_matches_contract(data_root):
+    """Dữ liệu tổng hợp đúng hợp đồng: ảnh .jpg không vuông, w/h trong manifest khớp file, mask cùng kích thước."""
     tr = frames(data_root, "ffpp", "train")
     assert (tr.path.map(lambda p: p.suffix) == ".jpg").all() and (tr.w != tr.h).any()
     for p, w, h in tr[["path", "w", "h"]].head(8).itertuples(index=False):
@@ -178,7 +178,7 @@ def test_raw_and_raw_rep_items(data_root):
 
 
 def test_legacy_seam_rows_never_used(data_root, tmp_path):
-    """Manifest v2 cũ còn dòng seam (nhãn 0): aug_frames bỏ chúng; tập rep giống hệt manifest mới chỉ có rep."""
+    """Manifest cũ còn dòng seam (nhãn 0): aug_frames bỏ chúng; tập rep giống hệt manifest mới chỉ có rep."""
     from synth_ffpp import make_data_root
 
     man = pd.read_parquet(data_root / "ffpp" / "manifest_aug.parquet")

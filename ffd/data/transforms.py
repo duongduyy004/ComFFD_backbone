@@ -3,7 +3,7 @@ Chuẩn hóa mean/std theo backbone nằm trong model (`ffd.backbone.Normalize`,
 
 Preprocessing lưu crop ở độ phân giải gốc (JPEG q95, không vuông). `to_size` kéo thẳng về 224x224, không giữ tỉ lệ.
 INTER_AREA khi thu nhỏ cả hai chiều, INTER_CUBIC trong mọi trường hợp còn lại
-(`thiet_ke_preprocessing_v2_2026-11-26.md` mục 7). Ảnh đã 224x224 đi qua nguyên vẹn.
+Ảnh đã 224x224 đi qua nguyên vẹn.
 JPEG lúc train áp **sau** resize.
 JPEG gọi qua `ffd.io_utils.jpeg` (tra tên lúc gọi, để test đếm được tại một điểm).
 Trạng thái: chưa chạy thử trên dữ liệu thật.

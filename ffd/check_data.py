@@ -1,11 +1,10 @@
-"""Kiểm (CHỈ ĐỌC) một data_root có đúng là dữ liệu preprocessing_v2 đã dùng cho các run chính hay không
-(CompFFD/ket_qua_chinh_v2_2026-12-22.md). Không cần GPU, không mở ảnh.
+"""Kiểm (CHỈ ĐỌC) một data_root có đúng là dữ liệu đã dùng cho các run chính hay không. Không cần GPU, không mở ảnh.
 
-    python -m ffd.check_v2 --data-root C:\\duy_output\\preprocessing_v2 [--celebdf-name celebdf_full] [--content]
+    python -m ffd.check_data --data-root C:\\duy_output\\preprocessing_v2 [--celebdf-name celebdf_full] [--content]
 
 Mặc định so sha256 của params.json và 3 manifest. `--content` dành cho dữ liệu SINH LẠI (byte parquet có thể khác dù nội
 dung giống): so tập frame val/test/Celeb-DF và số rep trước/sau lọc. `--content` không so pixel hay hộp crop.
-Mã thoát: 0 đạt, 1 không đạt. Trạng thái: chưa chạy thử trên dữ liệu v2 thật.
+Mã thoát: 0 đạt, 1 không đạt.
 """
 from __future__ import annotations
 
@@ -20,7 +19,7 @@ import pandas as pd
 from .data import ffpp
 from .data.augfilter import filter_aug
 
-# Từ run_info.json của run raw / raw_rep_filt v2; Celeb-DF = bộ 518 video (result_celebdf_full.json)
+# Từ run_info.json của run raw / raw_rep_filt; Celeb-DF = bộ 518 video (result_celebdf_full.json)
 HASHES = {
     "params.json": "62fff2342133d9bc6bd45b574115bd3f09c8b79be860b111ad43866f3aa12ad6",
     "manifest_raw.parquet": "9ff5c0b132a83d29c6bc57c3f01ab368305e7e44f22e9993350a76993156dc68",
@@ -28,7 +27,7 @@ HASHES = {
     "celebdf": "de49173138662a4c7d9a8a35808d8d2b7e431c4373b5be487d53bf8bf692ab5e",
 }
 SETS = (("val", "ffpp", "val"), ("ffpp_test", "ffpp", "test"), ("celebdf", "celebdf", None))
-# (số frame, số video, sha256 tập "video_id|frame_idx") tính từ scores_*.parquet của run raw v2
+# (số frame, số video, sha256 tập "video_id|frame_idx") tính từ scores_*.parquet của run raw
 FRAMES = {
     "val": (24598, 776, "77ca2f7b5c6eb40a0f09ba63b0d9d15549ccebc9e0f80cbbc97d327fa7170067"),
     "ffpp_test": (24058, 756, "7474f189ad264abab2ba20313a6c97a38f0aabbb837e1d402b7e52bcd0ad4226"),
@@ -54,7 +53,7 @@ def _check_hashes(root: Path, celebdf_name: str) -> list[str]:
         if got[k] is None:
             errs.append(f"{label[k]}: thiếu file")
         elif got[k] != want:
-            errs.append(f"{label[k]}: sha256 {got[k][:12]}… khác bản v2 {want[:12]}…")
+            errs.append(f"{label[k]}: sha256 {got[k][:12]}… khác bản chuẩn {want[:12]}…")
     return errs
 
 
@@ -68,7 +67,7 @@ def _check_content(root: Path, celebdf_name: str) -> list[str]:
             continue
         if got != tuple(FRAMES[name]):
             n, v, _ = FRAMES[name]
-            errs.append(f"{name}: {got[0]} frame / {got[1]} video, v2 có {n} / {v} (hoặc cùng số nhưng khác tập frame)")
+            errs.append(f"{name}: {got[0]} frame / {got[1]} video, bản chuẩn có {n} / {v} (hoặc cùng số nhưng khác tập frame)")
     try:
         _, st = filter_aug(ffpp.aug_frames(root))
     except (FileNotFoundError, ValueError) as e:
@@ -76,17 +75,17 @@ def _check_content(root: Path, celebdf_name: str) -> list[str]:
     n, kept, tau = REP
     if (st["n_rep_before"], st["n_rep_kept"]) != (n, kept) or not math.isclose(st["tau_m"], tau, rel_tol=1e-9):
         errs.append(f"rep: {st['n_rep_before']} -> {st['n_rep_kept']} sau lọc, tau_m={st['tau_m']:.9g}; "
-                    f"v2 có {n} -> {kept}, tau_m={tau:.9g}")
+                    f"bản chuẩn có {n} -> {kept}, tau_m={tau:.9g}")
     return errs
 
 
-def check_v2(data_root: Path, celebdf_name: str = "celebdf", content: bool = False) -> list[str]:
+def check_data(data_root: Path, celebdf_name: str = "celebdf", content: bool = False) -> list[str]:
     """Danh sách lỗi; rỗng = đạt. `content=True`: so nội dung thay cho sha256 file."""
     return (_check_content if content else _check_hashes)(Path(data_root), celebdf_name)
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Kiểm data_root có phải dữ liệu preprocessing_v2 (chỉ đọc)")
+    ap = argparse.ArgumentParser(description="Kiểm data_root có phải dữ liệu chính (chỉ đọc)")
     ap.add_argument("--data-root", required=True, type=Path)
     ap.add_argument("--celebdf-name", default="celebdf", help="thư mục chứa bộ Celeb-DF 518 video")
     ap.add_argument("--content", action="store_true", help="so nội dung (dữ liệu sinh lại) thay cho sha256")
@@ -94,10 +93,10 @@ def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
         if hasattr(s, "reconfigure"):
             s.reconfigure(encoding="utf-8")
-    errs = check_v2(a.data_root, a.celebdf_name, a.content)
+    errs = check_data(a.data_root, a.celebdf_name, a.content)
     for e in errs:
         print(f"[lệch] {e}")
-    print("KHÔNG ĐẠT" if errs else "ĐẠT: " + ("nội dung khớp v2" if a.content else "đúng dữ liệu v2 (sha256 khớp)"))
+    print("KHÔNG ĐẠT" if errs else "ĐẠT: " + ("nội dung khớp dữ liệu chính" if a.content else "đúng dữ liệu chính (sha256 khớp)"))
     return int(bool(errs))
 
 

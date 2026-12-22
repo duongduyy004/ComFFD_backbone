@@ -15,7 +15,7 @@
 | 0 | `config.yaml` | raw + rep đã lọc, sampler `epoch`, nhãn cứng, không StrongAug |
 | 1 | `raw_rep_filt.yaml` | balanced 16/8/8 + `rep_label: 0.9` + StrongAug |
 | 1+Mask | `raw_rep_filt_mask_noblend.yaml` | Arm 1 + `mask_loss: true`, `lambda_seg: 0.3` (giữ `aug_manifest: manifest_aug`, bỏ qua Arm 2) |
-| 2 | `raw_rep_filt_blend.yaml` | + `aug_manifest: manifest_aug_blend` (dữ liệu `aug_blend/` của v2 đã có sẵn; sinh lại thì lấy `build_rep_blend.py` từ tag `preprocessing_v2_monolith`) |
+| 2 | `raw_rep_filt_blend.yaml` | + `aug_manifest: manifest_aug_blend` (dữ liệu `aug_blend/` đã có sẵn; sinh lại thì lấy `build_rep_blend.py` từ tag `preprocessing_v2_monolith`) |
 | 3 | `raw_rep_filt_mask.yaml` | + `mask_loss: true`, `lambda_seg: 0.3` |
 | 4 | `raw_rep_filt_stress.yaml` | + `peft: lora+ln`, `lr_ln: 2.0e-5`, `p_stress: 0.5`, `stress_k: 0.35` |
 | 5 | (không có YAML) | `ffd.cli calib` trên run của arm bất kỳ |
@@ -38,4 +38,4 @@ python -m ffd.cli eval --run backbones/clip_vit_l14/lora/checkpoints/<run_name>
 
 ## Ghi chú
 
-- Kết quả ViT-L v2 không so trực tiếp với ViT-B/16 (khác patch, độ sâu) hay với v1 (dữ liệu PNG 224).
+- Kết quả ViT-L không so trực tiếp với ViT-B/16 (khác patch, độ sâu) hay với v1 (dữ liệu PNG 224).
