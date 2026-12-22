@@ -57,9 +57,14 @@ preprocessing (thư mục chứa `ffpp/` và `celebdf/`), hoặc thêm `--set da
 | Arm | YAML (`backbones/clip_vit_l14/lora/`) | Cấu hình chính |
 |---|---|---|
 | `raw` | `raw.yaml` | `arm: raw`, `sampler: balanced` (16 Real / 16 Fake), `strong_aug: true` |
-| `raw_rep` | `raw_rep.yaml` | `arm: raw_rep`, `sampler: balanced` (`rep_frac: 0.25` -> 16/8/8, `match_raw_steps: true`), `rep_label: 0.9` (`rep_label_min: null`), `strong_aug: true` |
-| `raw_rep_filt` | `raw_rep_filt.yaml` | `arm: raw_rep_filt` (lọc `r >= 0.75`, `mask_frac_final >= median`), `sampler: balanced` (16/8/8, `match_raw_steps: true`), `rep_label: 0.9`, `strong_aug: true` |
+| `raw_rep` | `raw_rep.yaml` | `arm: raw_rep`, `sampler: balanced` (16/8/8), `rep_label: 0.9`, `strong_aug: true` |
+| `raw_rep_filt` | `raw_rep_filt.yaml` | `arm: raw_rep_filt` (lọc `r >= 0.75`, `mask_frac_final >= median`), `sampler: balanced` (16/8/8), `rep_label: 0.9`, `strong_aug: true` |
 | `calib` | (không có YAML) | Hậu xử lý: T và τ* (Youden J) fit trên FF++ val, video = top-30% frame |
+
+**Bản chính từ 22/12/2026 là v2** (dữ liệu `preprocessing_v2`); ba YAML ra đúng `config_hash` của run v2, `tests/test_config.py`
+khóa các hash này. Bản trước đó (`match_raw_steps: true`, dữ liệu mới) ở tag `detector_v3`. Kiểm dữ liệu trước khi train:
+`python -m ffd.check_v2 --data-root C:\duy_output\preprocessing_v2`. Run mới phải đặt `--set run_name=...`:
+**không `train --force` với run_name `raw`, `raw_rep`, `raw_rep_filt`**, lệnh đó xóa kết quả v2.
 
 Tham số train chung: `lr: 1.0e-4`, `max_epochs: 15`, `patience: 3`, `batch_size: 32`, LoRA r16/alpha16 trên `q_proj`,
 `v_proj`, `warmup_frac: 0.05`, `p_jpeg: 0.5` (bị bỏ qua khi `strong_aug: true`). Best epoch theo AUC frame FF++ val

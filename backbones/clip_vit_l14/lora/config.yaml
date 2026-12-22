@@ -1,6 +1,6 @@
 # CLIP ViT-L/14, fine-tune LoRA. Chạy mọi lệnh từ thư mục detector/: --config backbones/clip_vit_l14/lora/config.yaml
 # Copy từ clip_vit_b16/lora, chỉ đổi khối backbone và ckpt_root. Chưa chạy thử trên GPU.
-data_root: C:\duy_output\preprocessing # = out_root của preprocessing (sửa theo máy)
+data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_l14/lora/checkpoints # run nằm ở ckpt_root/<run_name>
 
 # ---- backbone (đổi backbone = đổi khối này, không sửa code) ----

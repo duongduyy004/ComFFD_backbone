@@ -226,3 +226,12 @@ def test_drop_removed_keys_does_not_mutate_input():
     assert drop_removed_keys(d, "t") == {"data_root": "x"} and "feat_norm" in d
     with pytest.raises(ValueError, match="run_info"):
         drop_removed_keys({"select_metric": "bce"}, "run_info")
+
+
+@pytest.mark.parametrize("arm,want", [("raw", "a1031788ec1f"), ("raw_rep", "f165a0967345"),
+                                      ("raw_rep_filt", "b515c790bd9b")])
+def test_arm_yaml_matches_v2_run(arm, want):
+    """YAML 3 arm phải ra đúng config_hash của run v2 (CompFFD/ket_qua_chinh_v2_2026-12-22.md)."""
+    cfg = load_train_config(Path(__file__).resolve().parents[1] / f"backbones/clip_vit_l14/lora/{arm}.yaml")
+    assert config_hash(cfg) == want
+    assert str(cfg.data_root).endswith("preprocessing_v2")

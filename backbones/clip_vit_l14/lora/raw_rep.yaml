@@ -1,7 +1,7 @@
-# Arm raw_rep (cấu hình tối ưu cho dữ liệu Hướng 1): FF++ raw + mọi rep sạch (blend_r=[0.75,1,1], region_frac<=0.35),
-# batch cân bằng 16 Real : 8 Fake : 8 Rep, khớp số bước/epoch với raw (compute-matched), nhãn mềm phẳng 0.9, StrongAug.
+# Arm raw_rep (cấu hình v2): FF++ raw + mọi rep chưa lọc, batch cân bằng 16 Real : 8 Fake : 8 Rep,
+# số bước/epoch theo raw + rep (không khớp với raw), nhãn mềm phẳng 0.9, StrongAug.
 # Chạy từ detector/: python -m ffd.cli train --config backbones/clip_vit_l14/lora/raw_rep.yaml
-data_root: C:\duy_output\preprocessing # = out_root của preprocessing (sửa theo máy)
+data_root: C:\duy_output\preprocessing_v2 # = out_root của preprocessing (sửa theo máy)
 ckpt_root: backbones/clip_vit_l14/lora/checkpoints
 
 model_class: CLIPVisionModel
@@ -30,10 +30,7 @@ p_jpeg: 0.5 # bị bỏ qua khi strong_aug: true (StrongAug đã có JPEG)
 jpeg_q: 95
 
 sampler: balanced
-rep_frac: 0.25 # batch 32 -> 16 real : 8 fake : 8 rep
-match_raw_steps: true # số batch/epoch = raw (compute-matched)
 rep_label: 0.9 # nhãn mềm phẳng 0.9
-rep_label_min: null # tắt nhãn theo diện tích [0.7, 0.9]
 strong_aug: true
 
 grad_checkpointing: false

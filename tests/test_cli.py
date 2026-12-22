@@ -118,7 +118,7 @@ def test_l14_arm_yamls_load():
     assert raw.run_name == "raw" and raw.arm == "raw" and raw.sampler == "balanced" and raw.strong_aug is True
     for c, arm in ((rep, "raw_rep"), (filt, "raw_rep_filt")):
         assert c.run_name == arm and c.arm == arm and c.sampler == "balanced" and c.strong_aug is True
-        assert c.rep_frac == 0.25 and c.match_raw_steps is True
+        assert c.rep_frac == 0.25 and c.match_raw_steps is False
         assert c.rep_label == 0.9 and c.rep_label_min is None
         assert c.mask_loss is False and c.p_stress == 0.0 and c.peft == "lora"
     assert config_hash(raw) == "a1031788ec1f"
