@@ -47,7 +47,7 @@ backbones/
       config.yaml                             config gốc (backbone + train + máy)
       raw.yaml, raw_rep.yaml, raw_rep_filt.yaml   3 arm chính (balanced + StrongAug), xem bảng dưới
       checkpoints/                            ckpt_root (nội dung không lên git)
-  clip_vit_b16/lora/     ViT-B/16 (chỉ để thử nhanh)
+  clip_vit_b16/lora/     ViT-B/16: raw.yaml, raw_rep.yaml, raw_rep_filt.yaml (cùng tham số train với ViT-L/14)
 ```
 
 Lệnh chạy từ thư mục `detector/`; `ckpt_root` tương đối với `detector/`. Sửa `data_root` trong config = `out_root` của

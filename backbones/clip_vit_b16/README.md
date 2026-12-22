@@ -1,7 +1,7 @@
-# Backbone CLIP ViT-B/16 (thử nhanh)
+# Backbone CLIP ViT-B/16
 
-Chỉ còn `lora/` (LoRA r16/alpha16 trên `q_proj`, `v_proj`, arm `raw_rep_filt`). Config LN-tuning `ln/` đã gỡ ngày
-09/12/2026 cùng peft `ln`. Các arm chính chạy trên ViT-L/14 (`../clip_vit_l14/`).
+Chỉ còn `lora/` (LoRA r16/alpha16 trên `q_proj`, `v_proj`, ba arm `raw`, `raw_rep`, `raw_rep_filt`). Config LN-tuning `ln/` đã gỡ ngày
+09/12/2026 cùng peft `ln`. Tham số train giống ba arm của ViT-L/14 (`../clip_vit_l14/`).
 
 ## Model
 
@@ -10,11 +10,13 @@ Chỉ còn `lora/` (LoRA r16/alpha16 trên `q_proj`, `v_proj`, arm `raw_rep_filt
 
 ## Lệnh (PowerShell, từ thư mục `detector/`, đã activate `.venv`)
 
-Sửa `data_root` trong `lora/config.yaml` theo máy (hoặc thêm `--set data_root=...`).
+Sửa `data_root` trong YAML của arm theo máy (hoặc thêm `--set data_root=...`).
 
 ```powershell
-python -m ffd.cli smoke --config backbones/clip_vit_b16/lora/config.yaml --steps 50
-python -m ffd.cli train --config backbones/clip_vit_b16/lora/config.yaml
+python -m ffd.cli smoke --config backbones/clip_vit_b16/lora/raw_rep_filt.yaml --steps 50
+python -m ffd.cli train --config backbones/clip_vit_b16/lora/raw.yaml
+python -m ffd.cli train --config backbones/clip_vit_b16/lora/raw_rep.yaml
+python -m ffd.cli train --config backbones/clip_vit_b16/lora/raw_rep_filt.yaml
 ```
 
 ## Ghi chú

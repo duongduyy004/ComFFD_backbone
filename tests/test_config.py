@@ -90,7 +90,7 @@ def test_file_hash(tmp_path):
 
 
 def test_backbone_folders_valid():
-    """backbones/<backbone>/ có README.md; mỗi backbones/<backbone>/<peft>/ có config.yaml hợp lệ với peft = tên thư mục
+    """backbones/<backbone>/ có README.md; mỗi YAML trong backbones/<backbone>/<peft>/ hợp lệ với peft = tên thư mục
     và ckpt_root = thư mục checkpoints/ của chính nó."""
     root = Path(__file__).resolve().parents[1]
     bbs = sorted(d for d in (root / "backbones").iterdir() if d.is_dir())
@@ -98,21 +98,24 @@ def test_backbone_folders_valid():
     hashes, n = set(), 0
     for bb in bbs:
         assert (bb / "README.md").is_file(), bb
-        fts = sorted(d for d in bb.iterdir() if d.is_dir() and (d / "config.yaml").is_file())
+        fts = sorted(d for d in bb.iterdir() if d.is_dir() and any(d.glob("*.yaml")))
         assert fts, f"{bb} không có thư mục kiểu fine-tune nào"
         for d in fts:
             assert (d / "checkpoints").is_dir(), d
-            c = load_train_config(d / "config.yaml")
-            assert c.peft == d.name, d
-            assert c.ckpt_root == Path("backbones") / bb.name / d.name / "checkpoints", d
-            assert c.arm == "raw_rep_filt" and (c.lr, c.p_jpeg, c.max_epochs) == (1e-4, 0.5, 15)
-            hashes.add(config_hash(c))
-            n += 1
+            for y in sorted(d.glob("*.yaml")):
+                c = load_train_config(y)
+                assert c.peft == d.name, y
+                assert c.ckpt_root == Path("backbones") / bb.name / d.name / "checkpoints", y
+                assert c.arm == ("raw_rep_filt" if y.stem == "config" else y.stem), y
+                assert (c.lr, c.p_jpeg, c.max_epochs) == (1e-4, 0.5, 15), y
+                hashes.add(config_hash(c))
+                n += 1
     assert len(hashes) == n  # cấu hình khác -> config_hash khác
-    lora = load_train_config(root / "backbones/clip_vit_b16/lora/config.yaml")
+    lora = load_train_config(root / "backbones/clip_vit_b16/lora/raw.yaml")
     assert lora.model_name == "openai/clip-vit-base-patch16" and lora.model_class == "CLIPVisionModel"
-    # Chỉ khóa arm đổi (raw -> raw_rep_filt, 09/12/2026); đặt lại arm="raw" thì trùng hash run B16
-    assert config_hash(dataclasses.replace(lora, arm="raw")) == "5a15b889d0bf"
+    # Tắt balanced + StrongAug thì trùng hash run B16 cũ (arm raw)
+    old = dataclasses.replace(lora, sampler=TrainConfig.sampler, strong_aug=TrainConfig.strong_aug)
+    assert config_hash(old) == "5a15b889d0bf"
     assert not (root / "backbones/clip_vit_b16/ln").exists()  # LN-tuning thuần đã gỡ 09/12/2026
 
 
