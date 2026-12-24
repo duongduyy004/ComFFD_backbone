@@ -77,6 +77,21 @@ python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_s321 -
 
 ---
 
+## Đầu vùng (Pha 2): vùng nào bị thay và ở đâu
+```powershell
+# chạy thử
+python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2 --max-train 640 --max-val 200 --epochs 1 --out checkpoints/region_head/smoke
+# chạy thật
+python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2
+# chỉ sau khi đã chốt trên val
+python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321 --split test --data-root C:\duy_output\preprocessing_v2
+```
+- Cần `ffpp/e0/` sinh bằng `preprocessing/ffpp_labels_e0.py`. Specialist đóng băng; chỉ train đầu vùng và một đầu đối chứng (học trên ảnh real nên chỉ biết vị trí).
+- Ghi `checkpoints/region_head/<tên run>/`: `head.pt` (hai đầu + ngưỡng vùng fit trên val), `result_<split>.{md,json}`, `scores_{rep,fake}_<split>.parquet`, `train_log.csv`. Đã có `head.pt` thì từ chối, trừ khi thêm `--force`.
+- Số chính: Part-AUC trong từng method trên nhãn E0. Cổng nằm ở `gate` trong `region_head.py`; `eval --split test` chỉ báo cáo, không fit gì.
+
+---
+
 ## 3. Chạy Unit Test trên CPU (không cần GPU/mạng)
 ```powershell
 python -m pytest tests/test_mllm.py -v
