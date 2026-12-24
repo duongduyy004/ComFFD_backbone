@@ -3,7 +3,7 @@
 Bối cảnh: MLLM đạt Part-AUC (rep) ≈ 0.59 trên rep_test. H0 tách hai khả năng: token thiếu thông tin vùng, hay token
 có mà LLM không đọc ra (CompFFD/brainstorm_tich_hop_llm_2026-12-22.md).
 
-Fit trên rep train (đã lọc như `raw_rep_filt`), chấm MỘT lần trên rep_val sau epoch cuối. Không chọn epoch, lr hay
+Fit trên rep train, chấm MỘT lần trên rep_val sau epoch cuối. Không chọn epoch, lr hay
 layer theo val; không đọc FF++ test hay Celeb-DF. Specialist đóng băng, ảnh không augment.
 
 Hai probe trên mỗi nguồn token (trunk × layer × ảnh):
@@ -16,12 +16,17 @@ Hai probe trên mỗi nguồn token (trunk × layer × ảnh):
   AUC > 0.5 chỉ có thể đến từ vị trí, giải phẫu hoặc cách chọn vùng, không phải từ dấu vết giả mạo.
 - trunk `clip`: cùng model, tắt LoRA. Cho biết thông tin có sẵn trong CLIP hay do specialist học được.
 
+Lọc rep (`--filter-mode`, train và val luôn cùng một bộ lọc):
+- `none` (mặc định, số chính từ 24/12/2026, đổi trước khi có kết quả): mọi rep, vì bộ lọc cũ bỏ gần hết mẫu một vùng.
+- `stratified`: như `none` nhưng tập train lấy đều theo ô (regions, method); val giữ phân bố tự nhiên.
+- `cprf`: bộ lọc của arm `raw_rep_filt`, chỉ để so với số cũ.
+
 Quy tắc quyết định (chốt 22/12/2026, trước khi có kết quả): xem `verdict`. Số chính là trunk `lora`, layer cuối (đúng
 token mà LLM nhận khi không đặt `specialist_tap_layers`), ảnh `rep`, probe region. Các dòng khác chỉ để tham khảo.
 
 Chạy từ `detector/`:
-    python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt --data-root <data_root>
-Cần `<data_root>/ffpp/manifest_aug_val.parquet`.
+    python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root <data_root>
+Cần `<data_root>/ffpp/manifest_aug_val.parquet` sinh bằng `preprocessing/ffpp_rep_eval.py`.
 Trạng thái: đã chạy thử với trọng số thật trên CPU (4 cặp train, 8 cặp val); chưa chạy trên GPU, chưa có kết quả H0.
 """
 from __future__ import annotations
@@ -50,22 +55,31 @@ from .specialist import FrozenSpecialist
 
 TRUNKS = ("lora", "clip")
 SOURCES = ("rep", "real")
+FILTER_MODES = ("none", "stratified", "cprf")
 HAS_INFO, LACKS_INFO, CONTROL_MAX = 0.80, 0.65, 0.60
 MIN_TRAIN, MIN_VAL = 2000, 500  # ít hơn là chạy thử: AUC thấp có thể chỉ do probe chưa khớp
 
 
 # ---------------------------------------------------------------- dữ liệu
-def load_pairs(data_root, split: str) -> pd.DataFrame:
+def load_pairs(data_root, split: str, filter_mode: str = "none") -> pd.DataFrame:
     """Cặp (rep, real cùng tid và frame) kèm mask và nhãn vùng. split ∈ {"train", "val"}."""
+    if filter_mode not in FILTER_MODES:
+        raise ValueError(f"filter_mode phải thuộc {FILTER_MODES}, nhận {filter_mode!r}")
     if split not in ("train", "val"):
         raise LeakageError(f"probe H0 chỉ đọc train/val, nhận {split!r}")
     allow_read("train", f"ffpp_{split}")
     raw = ffpp.frames(data_root, "ffpp", split)
     real = raw[raw.label.astype(int) == 0]
     lookup = {(str(t), int(f)): p for t, f, p in zip(real.tid, real.frame_idx, real.path)}
-    train = split == "train"  # manifest_aug_val đã lọc r / mask_frac lúc sinh: lọc lại sẽ bỏ thêm một nửa
-    aug, _ = load_aug_with_regions(data_root, "manifest_aug" if train else "manifest_aug_val", filter_rep=train,
-                                   guard_what="ffpp_aug" if train else "ffpp_val")
+    train, cprf = split == "train", filter_mode == "cprf"
+    aug, _ = load_aug_with_regions(data_root, "manifest_aug" if train else "manifest_aug_val",
+                                   filter_rep=train and cprf, guard_what="ffpp_aug" if train else "ffpp_val")
+    if not train:  # val lọc theo cột in_cprf (median của rep TRAIN), không tính lại median trên val
+        if "in_cprf" not in aug:
+            raise ValueError("manifest_aug_val không có cột in_cprf (bản cũ đã lọc sẵn): "
+                             "sinh lại bằng preprocessing/ffpp_rep_eval.py")
+        if cprf:
+            aug = aug[aug.in_cprf.astype(bool)].reset_index(drop=True)
     foreign = sorted(set(aug.tid) - set(raw.tid.astype(str)))
     if foreign:
         raise LeakageError(f"rep {split} có tid ngoài split {split} (ví dụ {foreign[0]!r})")
@@ -82,6 +96,15 @@ def load_pairs(data_root, split: str) -> pd.DataFrame:
 
 def subsample(df: pd.DataFrame, n: int | None, seed: int) -> pd.DataFrame:
     return df if n is None or n >= len(df) else df.sample(n=n, random_state=seed).reset_index(drop=True)
+
+
+def stratified(df: pd.DataFrame, n: int | None, seed: int) -> pd.DataFrame:
+    """Lấy n dòng đều nhất có thể theo ô (regions, method): ô ít mẫu lấy hết, phần thiếu chia cho các ô còn lại."""
+    if n is None or n >= len(df):
+        return df
+    d = df.sample(frac=1, random_state=seed)
+    order = d.groupby(["regions", "method"]).cumcount().to_numpy().argsort(kind="stable")
+    return d.iloc[order[:n]].reset_index(drop=True)
 
 
 class PairData(Dataset):
@@ -255,7 +278,7 @@ def _markdown(res: dict) -> str:
          f"Số chính `{res['primary']}`: Part-AUC (rep) macro {f(res['part_auc'])} "
          f"[{f(res['part_auc_ci95'][0])}, {f(res['part_auc_ci95'][1])}]; đối chứng real "
          f"{f(res['control_part_auc'])} [{f(res['control_ci95'][0])}, {f(res['control_ci95'][1])}].", "",
-         f"Train {res['n_train']} cặp, val {res['n_val']} cặp ({res['n_val_tid']} tid). CI bootstrap theo tid. Exploratory.",
+         f"Lọc rep: `{res['config']['filter_mode']}`. Train {res['n_train']} cặp, val {res['n_val']} cặp ({res['n_val_tid']} tid). CI bootstrap theo tid. Exploratory.",
          ""]
     if not res["same_data_as_specialist"]:
         L += ["> manifest_raw khác lúc train specialist: crop có thể lệch so với dữ liệu specialist đã thấy.", ""]
@@ -269,16 +292,17 @@ def _markdown(res: dict) -> str:
 def run_probe(spec: FrozenSpecialist, data_root, out_dir, *, trunks=TRUNKS, max_train: int | None = 8000,
               max_val: int | None = None, epochs: int = 5, batch_size: int = 32, lr: float = 1e-3,
               weight_decay: float = 1e-2, seed: int = 0, device="cpu", num_workers: int = 0,
-              specialist_raw_sha: str | None = None) -> dict:
+              specialist_raw_sha: str | None = None, filter_mode: str = "none") -> dict:
     if "lora" not in trunks:
         raise ValueError("cần trunk 'lora': số chính của H0 lấy từ đó")
     last = spec.detector.trunk.num_layers
     if last not in spec.tap_layers:
         raise ValueError(f"tap_layers phải có layer cuối ({last}): số chính của H0 lấy từ đó")
-    tr, va = load_pairs(data_root, "train"), load_pairs(data_root, "val")
+    tr, va = load_pairs(data_root, "train", filter_mode), load_pairs(data_root, "val", filter_mode)
     if set(tr.tid) & set(va.tid):
         raise LeakageError("tid trùng giữa train và val")
-    tr, va = subsample(tr, max_train, seed), subsample(va, max_val, seed)
+    tr = (stratified if filter_mode == "stratified" else subsample)(tr, max_train, seed)
+    va = subsample(va, max_val, seed)
     kw = dict(batch_size=batch_size, device=device, num_workers=num_workers)
     probes, log = fit(spec, tr, trunks, epochs=epochs, lr=lr, weight_decay=weight_decay, seed=seed, **kw)
     region, patch = predict(spec, probes, va, trunks, **kw)
@@ -303,7 +327,7 @@ def run_probe(spec: FrozenSpecialist, data_root, out_dir, *, trunks=TRUNKS, max_
            "control_part_auc": pick[ctrl], "control_ci95": ci_c, "rows": rows,
            "n_train": len(tr), "n_val": len(va), "n_val_tid": int(va.tid.nunique()),
            "thresholds": {"has_info": HAS_INFO, "lacks_info": LACKS_INFO, "control_max": CONTROL_MAX},
-           "config": {"trunks": list(trunks), "layers": list(spec.tap_layers), "max_train": max_train,
+           "config": {"filter_mode": filter_mode, "trunks": list(trunks), "layers": list(spec.tap_layers), "max_train": max_train,
                       "max_val": max_val, "epochs": epochs, "batch_size": batch_size, "lr": lr,
                       "weight_decay": weight_decay, "seed": seed, "data_root": str(data_root)},
            "same_data_as_specialist": hashes["manifest_sha256"]["raw"] == specialist_raw_sha,
@@ -323,7 +347,8 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="python -m mllm.probe_h0", description=__doc__.splitlines()[0])
     p.add_argument("--run", required=True, help="thư mục run specialist (best.pt + run_info.json)")
     p.add_argument("--data-root", default=None, help="mặc định: data_root trong run_info.json")
-    p.add_argument("--out", default="checkpoints/probe_h0")
+    p.add_argument("--out", default=None, help="mặc định: checkpoints/probe_h0/<tên run>_<filter-mode>")
+    p.add_argument("--filter-mode", choices=FILTER_MODES, default="none")
     p.add_argument("--layers", default="12,18,23,24", help="phải chứa layer cuối")
     p.add_argument("--trunks", default=",".join(TRUNKS))
     p.add_argument("--max-train", type=int, default=8000)
@@ -340,14 +365,15 @@ def main(argv=None) -> None:
     if set(trunks) - set(TRUNKS):
         p.error(f"--trunks chỉ nhận {TRUNKS}")
     info = json.loads((Path(a.run) / "run_info.json").read_text(encoding="utf-8"))
+    out = Path(a.out) if a.out else Path("checkpoints/probe_h0") / f"{Path(a.run).resolve().name}_{a.filter_mode}"
     root = a.data_root or info["config"]["data_root"]
     spec = FrozenSpecialist(Path(a.run), tap_layers=tuple(int(v) for v in a.layers.split(",")), data_root=root,
                             device=a.device)
-    run_probe(spec, root, a.out, trunks=trunks, max_train=a.max_train, max_val=a.max_val, epochs=a.epochs,
+    run_probe(spec, root, out, trunks=trunks, max_train=a.max_train, max_val=a.max_val, epochs=a.epochs,
               batch_size=a.batch_size, lr=a.lr, weight_decay=a.weight_decay, seed=a.seed, device=a.device,
-              num_workers=a.num_workers,
+              num_workers=a.num_workers, filter_mode=a.filter_mode,
               specialist_raw_sha=info.get("data_hashes", {}).get("manifest_sha256", {}).get("raw"))
-    print((Path(a.out) / "result_h0.md").read_text(encoding="utf-8"))
+    print((out / "result_h0.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

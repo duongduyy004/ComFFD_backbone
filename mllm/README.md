@@ -69,9 +69,11 @@ python -m mllm.cli infer --run checkpoints/mllm/qwen3vl_4b_s2_cf_raw_rep_s321 --
 ## Probe H0: token specialist có thông tin vùng không? (branch `feat/llm-integration`)
 ```powershell
 python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2
+python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_s321 --data-root C:\duy_output\preprocessing_v2
 ```
-- Cần `ffpp/manifest_aug_val.parquet` trong `data_root`. Chỉ đọc FF++ train/val.
-- Ghi `checkpoints/probe_h0/{result_h0.md, result_h0.json, scores_h0.parquet}`. Quy tắc kết luận nằm ở `verdict` trong `probe_h0.py`.
+- Cần `ffpp/manifest_aug_val.parquet` sinh bằng `preprocessing/ffpp_rep_eval.py` (có cột `in_cprf`). Chỉ đọc FF++ train/val.
+- `--filter-mode`: `none` (mặc định, số chính), `stratified` (train lấy đều theo vùng × method), `cprf` (bộ lọc cũ). Train và val luôn cùng bộ lọc.
+- Ghi `checkpoints/probe_h0/<tên run>_<filter-mode>/{result_h0.md, result_h0.json, scores_h0.parquet}`. Quy tắc kết luận nằm ở `verdict` trong `probe_h0.py`.
 
 ---
 

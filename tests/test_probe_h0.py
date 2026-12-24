@@ -30,6 +30,7 @@ def root(data_root, tmp_path):
     vr = raw[(raw.split == "val") & (raw.label == 0)].reset_index(drop=True)
     val = aug.iloc[:len(vr)].copy()
     val["tid"], val["frame_idx"], val["path"] = vr.tid, vr.frame_idx, vr.path
+    val["in_cprf"] = [i % 2 == 0 for i in range(len(val))]
     val.to_parquet(ff / "manifest_aug_val.parquet", index=False)
     return r
 
@@ -81,6 +82,34 @@ def test_load_pairs_guards(root):
     d.to_parquet(p, index=False)
     with pytest.raises(LeakageError, match="ngoài split"):
         H.load_pairs(root, "val")
+
+
+def test_filter_modes_apply_to_train_and_val(spec, root, tmp_path):
+    p = root / "ffpp" / "manifest_aug.parquet"
+    d = pd.read_parquet(p)
+    d.loc[::2, "r"] = 0.25  # rep mờ: chỉ bộ lọc cũ mới bỏ
+    d.to_parquet(p, index=False)
+    n = {m: (len(H.load_pairs(root, "train", m)), len(H.load_pairs(root, "val", m))) for m in H.FILTER_MODES}
+    assert n["none"] == n["stratified"] == (len(d), 8) and n["cprf"][0] < len(d) and n["cprf"][1] == 4
+    res = H.run_probe(spec, root, tmp_path / "o", epochs=1, batch_size=4, filter_mode="stratified", max_train=8)
+    assert res["config"]["filter_mode"] == "stratified" and res["n_train"] == 8 and res["n_val"] == 8
+    assert "`stratified`" in (tmp_path / "o" / "result_h0.md").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="filter_mode"):
+        H.load_pairs(root, "train", "x")
+
+
+def test_old_prefiltered_val_manifest_is_refused(root):
+    p = root / "ffpp" / "manifest_aug_val.parquet"
+    pd.read_parquet(p).drop(columns="in_cprf").to_parquet(p, index=False)
+    with pytest.raises(ValueError, match="in_cprf"):
+        H.load_pairs(root, "val")
+
+
+def test_stratified_fills_rare_cells_first():
+    df = pd.DataFrame({"regions": ["skin"] * 90 + ["nose"] * 3 + ["eyes"] * 30, "method": "NT", "i": range(123)})
+    s = H.stratified(df, 43, 0)
+    assert s.regions.value_counts().to_dict() == {"skin": 20, "eyes": 20, "nose": 3} and s.i.is_unique
+    assert s.equals(H.stratified(df, 43, 0)) and len(H.stratified(df, None, 0)) == 123
 
 
 def test_mask_target_grid(root):
