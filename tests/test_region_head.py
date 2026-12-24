@@ -63,9 +63,10 @@ def spec(tiny, tmp_path):
     return FrozenSpecialist(detector=det, tap_layers=(12, 24))
 
 
-def test_train_then_eval_test_split(spec, root, tmp_path):
+@pytest.mark.parametrize("loc", [0, 6])
+def test_train_then_eval_test_split(spec, root, tmp_path, loc):
     before = {k: v.clone() for k, v in spec.state_dict().items()}
-    kw = dict(epochs=2, per_epoch=8, batch_size=4, fake_per_batch=2, n_boot=5)
+    kw = dict(epochs=2, per_epoch=8, batch_size=4, fake_per_batch=2, n_boot=5, loc_layers=loc)
     res = H.run_train(spec, root, tmp_path / "o", specialist_raw_sha="x", **kw)
     assert res["verdict"].startswith("too_small") and res["same_data"] is False and len(res["train_log"]) == 2
     assert all(torch.equal(v, before[k]) for k, v in spec.state_dict().items())  # specialist không đổi
@@ -77,6 +78,10 @@ def test_train_then_eval_test_split(spec, root, tmp_path):
     heads, ck = H.load_heads(tmp_path / "o/head.pt")
     assert ck["thresholds"] == list(res["metrics"]["thresholds"].values()) and ck["tap_layers"] == [12, 24]
     assert torch.isfinite(ck["method_prior"]).all() and res["config"]["n_fake_train"] == 79
+    assert ck["spec_threshold"] == res["metrics"]["spec_threshold"] and ("loc_main" in heads) == bool(loc)
+    if loc:  # cả hai lora_loc đều được train, và không phải cùng một bản
+        assert heads["loc_main"].B.abs().sum() > 0 and heads["loc_control"].B.abs().sum() > 0
+        assert not torch.equal(heads["loc_main"].B, heads["loc_control"].B)
     again = H.predict_rep(spec, heads, H.load_rep(root, "val"), batch_size=4, device="cpu")
     pd.testing.assert_frame_equal(again, pd.read_parquet(tmp_path / "o/scores_rep_val.parquet"), check_exact=False, atol=1e-4)
     t = H.run_eval(spec, heads, ck, root, tmp_path / "o", "test", batch_size=4, n_boot=5)
@@ -92,6 +97,50 @@ def test_rep_only_training_still_works(spec, root, tmp_path):
     res = H.run_train(spec, root, tmp_path / "b", fake_per_batch=0, **kw)
     assert res["config"]["n_fake_train"] == 0
     assert not any(v for k, v in res["gates"].items() if "mask trung bình" in k)  # không có mốc thì không qua cổng
+
+
+def test_lora_loc_only_changes_late_taps(spec):
+    """B = 0: trùng token đóng băng. B != 0: chỉ tầng 24 đổi; specialist không đổi và không còn hook."""
+    x = torch.rand(3, 3, 224, 224)
+    heads = H.build_heads(dict(dim=spec.dim, n_layers=2, grid=spec.grid), dict(dim=spec.dim, last=6, rank=2))
+    ref = spec(x)
+    hooks = lambda: [len(m._forward_hooks) + len(m._forward_pre_hooks) for m in spec.modules()]  # noqa: E731
+    before = hooks()
+    enc = H.encode(spec, heads, x)
+    assert torch.equal(enc["logit"], spec.detector(x)["logit"])
+    same = H.tokens(spec, heads, "main", enc, slice(None))
+    assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(same, ref["patch_layers"]))
+    torch.nn.init.normal_(heads["loc_main"].B)
+    a, b = H.tokens(spec, heads, "main", enc, slice(None)), H.tokens(spec, heads, "control", enc, slice(None))
+    assert torch.equal(a[0], ref["patch_layers"][0]) and not torch.allclose(a[1], ref["patch_layers"][1], atol=1e-3)
+    assert torch.allclose(b[1], ref["patch_layers"][1], atol=1e-5)
+    a[1].square().sum().backward()
+    assert heads["loc_main"].A.grad.abs().sum() > 0 and all(p.grad is None for p in spec.parameters())
+    for i in range(6):  # tầng nào cũng có gradient
+        assert heads["loc_main"].B.grad[i].abs().sum() > 0
+    again = spec(x)
+    assert torch.equal(again["cls"], ref["cls"]) and torch.equal(again["patch_last"], ref["patch_last"])
+    assert hooks() == before  # transformers có hook riêng của nó
+
+
+def test_lora_loc_must_reach_a_tap_layer(spec, root, tmp_path):
+    spec.tap_layers = spec.detector.trunk.tap_layers = (12, 18)
+    with pytest.raises(ValueError, match="không chạm"):
+        H.run_train(spec, root, tmp_path / "o", epochs=1, per_epoch=8, batch_size=4, n_boot=3)
+
+
+def test_first_checkpoints_still_load(spec, tmp_path):
+    h = H.build_heads(dict(dim=8, n_layers=1, grid=4), None)
+    H.save_heads(tmp_path / "head.pt", h, torch.zeros(5, 16), [0.0] * 4, 1.0, (24,), {}, {})
+    ck = torch.load(tmp_path / "head.pt", weights_only=True)
+    for k in ("loc_cfg", "spec_threshold", "method_prior"):
+        ck.pop(k)
+    torch.save(ck, tmp_path / "head.pt")
+    heads, meta = H.load_heads(tmp_path / "head.pt")
+    assert set(heads) == {"main", "control"}
+    spec.tap_layers = (24,)
+    with pytest.raises(ValueError, match="ngưỡng specialist"):
+        H.run_eval(spec, heads, meta, tmp_path, tmp_path, "test")
 
 
 def test_load_fake_rejects_images_outside_split(root):
@@ -282,6 +331,7 @@ def _scores(n=600, seed=0, good=True):
         d[f"lab_{g}"] = d[f"vis_{g}"] = y[:, j]
         d[f"z_{g}"] = rng.normal(size=n) + (3 * (y[:, j] == 1) if good else 0)
         d[f"real_{g}"], d[f"ctrl_{g}"] = rng.normal(size=n) - 3, rng.normal(size=n)
+    d["spec"], d["spec_real"] = rng.normal(size=n) + 6, rng.normal(size=n)
     d["patch_auc"], d["patch_auc_ctrl"], d["patch_auc_prior"] = 0.9 + rng.normal(0, .01, n), 0.8, 0.85
     return d
 
@@ -302,8 +352,8 @@ def test_evaluate_and_gate():
     one.loc[one.method == "F2F", "patch_auc"] = 0.84  # hơn đối chứng 0.80 nhưng thua mask trung bình của method 0.85
     g = H.gate(H.evaluate(d, one, n_boot=30))
     assert not g[name["gốc F2F"]] and g[name["gốc NT vượt đối"]]
-    fixed = H.evaluate(d, d, thresholds=np.full(4, 99.0), n_boot=5)
-    assert fixed["f1"] == 0 and fixed["thresholds"]["eyes"] == 99.0
+    fixed = H.evaluate(d, d, thresholds=(np.full(4, 99.0), 99.0), n_boot=5)
+    assert fixed["f1"] == 0 and fixed["real_flagged"] == 0 and fixed["thresholds"]["eyes"] == 99.0
     nan = {**m, "part_auc": float("nan"), "cond_auc_min": float("nan"), "real_flagged": float("nan"), "fake_by_method": {}}
     assert sum(H.gate(nan).values()) == 2
 
@@ -321,12 +371,22 @@ def test_calibrate_respects_real_budget_and_uses_fake():
     y = rng.integers(0, 2, (800, 4))
     z = y * 2.0 + rng.normal(size=y.shape)
     none = (np.zeros((0, 4), int), np.zeros((0, 4)))
-    for real in (rng.normal(1.0, 1, (500, 4)), np.full((500, 4), 0.7)):  # chồng lấn nhiều; và mọi điểm bằng nhau
-        t = H.calibrate(y, z, *none, real)
-        assert (real >= t).any(1).mean() <= H.REAL_BUDGET
-    base = H.calibrate(y, z, *none, np.zeros((0, 4)))
-    assert np.allclose(H.calibrate(y, z, *none, np.full((100, 4), -50.0)), base)  # real đã sạch: không nâng ngưỡng
-    assert (H.calibrate(y, z, y, z + 2, np.zeros((0, 4))) > base + 0.3).all()     # fake gốc có điểm cao hơn -> ngưỡng lên
+    for real in (rng.normal(1.0, 1, 500), np.full(500, 0.7)):  # chồng lấn nhiều; và mọi điểm bằng nhau
+        base, t = H.calibrate(y, z, *none, real)
+        assert (real >= t).mean() <= H.REAL_BUDGET
+    assert (H.calibrate(y, z, y, z + 2, real)[0] > base + 0.3).all()  # fake gốc có điểm cao hơn -> ngưỡng lên
+
+
+def test_name_regions_and_mouth_baseline_share_specialist_gate():
+    z, thr = np.array([[1.0, -1, 2, -5], [-3, -1, -2, -9], [5, 5, 5, 5]]), np.array([0, 0, 0, -8.5])
+    p = H.name_regions(z, thr, [True, True, False])
+    assert p.tolist() == [[1, 0, 1, 1], [0, 0, 0, 1], [0, 0, 0, 0]]  # hàng 2: không vùng nào vượt -> vùng gần ngưỡng nhất
+    d = _scores(1500)
+    fake = d.copy()
+    fake[H.VIS] = [0, 0, 1, 0]
+    fake.loc[fake.index % 2 == 0, "spec"] = -9.0  # specialist bỏ sót nửa số ảnh
+    nt = H.evaluate(d, fake, n_boot=5)["fake_by_method"]["NT"]
+    assert nt["recall"] == pytest.approx(0.5, abs=0.01) and nt["f1_mouth"] == pytest.approx(nt["recall"]) and nt["f1_mouth_flagged"] == 1
 
 
 def test_small_cells_are_excluded_and_method_prior_does_not_count():

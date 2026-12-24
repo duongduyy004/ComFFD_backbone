@@ -80,15 +80,17 @@ python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_s321 -
 ## Đầu vùng (Pha 2): vùng nào bị thay và ở đâu
 ```powershell
 # chạy thử
-python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2 --max-train 640 --max-val 200 --epochs 1 --out checkpoints/region_head/smoke
+python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2 --max-train 640 --max-val 200 --epochs 1 --out checkpoints/region_head/smoke_loc
 # chạy thật
 python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2
 # chỉ sau khi đã chốt trên val
-python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321_fake16 --split test --data-root C:\duy_output\preprocessing_v2
+python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321_fake16_loc6 --split test --data-root C:\duy_output\preprocessing_v2
 ```
 - Cần `ffpp/e0/` sinh bằng `preprocessing/ffpp_labels_e0.py`, gồm phần `--splits train_fake`. Specialist đóng băng; chỉ train đầu vùng và một đầu đối chứng (học trên ảnh real nên chỉ biết vị trí).
+- `lora_loc`: mỗi đầu có LoRA riêng (rank 8, lr 1e-4) ở 6 tầng cuối của CLIP; token tầng 24 được tính lại, điểm của specialist không đổi. `--loc-layers 0` = token đóng băng như hai lần train đầu.
+- Chỉ nêu vùng khi specialist báo fake (ngưỡng fit trên val, tối đa 7% ảnh real bị báo nhầm); mốc "luôn mouth" chịu cùng điều kiện.
 - Mỗi batch: 32 rep + 32 real + 16 fake gốc FF++ train (đều theo method). `--fake-per-batch 0` = chỉ rep và real, như lần train đầu.
-- Ghi `checkpoints/region_head/<tên run>_fake<K>/`: `head.pt` (hai đầu, ngưỡng vùng fit trên val, mask trung bình từng method), `result_<split>.{md,json}`, `scores_{rep,fake}_<split>.parquet`, `train_log.csv`. Đã có `head.pt` thì từ chối, trừ khi thêm `--force`.
+- Ghi `checkpoints/region_head/<tên run>_fake<K>_loc<L>/`: `head.pt` (hai đầu, `lora_loc`, ngưỡng vùng và ngưỡng specialist fit trên val, mask trung bình từng method), `result_<split>.{md,json}`, `scores_{rep,fake}_<split>.parquet`, `train_log.csv`. Đã có `head.pt` thì từ chối, trừ khi thêm `--force`.
 - Số chính: Part-AUC trong từng method trên nhãn E0. Cổng nằm ở `gate` trong `region_head.py`; `eval --split test` chỉ báo cáo, không fit gì.
 
 ---
