@@ -81,10 +81,10 @@ class FrozenSpecialist(nn.Module):
         det.eval()
         if device is not None:
             det = det.to(device)
-            if bf16_on_cuda and torch.device(device).type == "cuda":
-                cast_frozen_bf16(det)
 
         self.detector = det
+        if device is not None and bf16_on_cuda and torch.device(device).type == "cuda":
+            self.cast_bf16()
         self.dim = int(det.trunk.dim)
         self.grid = int(det.trunk.grid)
 
@@ -94,10 +94,15 @@ class FrozenSpecialist(nn.Module):
         self.detector.eval()
         return self
 
+    def cast_bf16(self) -> int:
+        """Ép bf16 trọng số đóng băng, TRỪ head phân loại: head tính ở fp32 (xem `BinaryHead`), nên phải giữ nguyên trọng số
+        để chạy được và để logit không bị lượng tử hóa bf16."""
+        return sum(cast_frozen_bf16(m) for k, m in self.detector.named_children() if k != "head")
+
     def cast_bf16_if_cuda(self) -> int:
         dev = next(self.detector.parameters()).device
         if dev.type == "cuda":
-            return cast_frozen_bf16(self.detector)
+            return self.cast_bf16()
         return 0
 
     @torch.no_grad()

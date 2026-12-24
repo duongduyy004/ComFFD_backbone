@@ -123,6 +123,25 @@ def test_lora_loc_only_changes_late_taps(spec):
     assert hooks() == before  # transformers có hook riêng của nó
 
 
+def test_gpu_precision_path_on_cpu(spec):
+    """Như trên CUDA: trọng số đóng băng bf16 dưới autocast. Head phân loại phải giữ fp32."""
+    x, w = torch.rand(4, 3, 224, 224), spec.detector.head.fc.weight.clone()
+    assert spec.cast_bf16() > 0
+    assert H._layers(spec)[-1].mlp.fc1.weight.dtype == torch.bfloat16 and torch.equal(spec.detector.head.fc.weight, w)
+    heads = H.build_heads(dict(dim=spec.dim, n_layers=2, grid=spec.grid), dict(dim=spec.dim, last=6, rank=2))
+    torch.nn.init.normal_(heads["loc_main"].B, std=0.01)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        enc = H.encode(spec, heads, x)
+        toks = H.tokens(spec, heads, "main", enc, slice(0, 4))
+        frozen = H.tokens(spec, heads, "control", enc, torch.tensor([1, 3]))
+    assert enc["logit"].dtype == torch.float32 and all(t.dtype == torch.float32 for t in toks)
+    assert torch.equal(frozen[1], enc["toks"][1][[1, 3]]) or torch.allclose(frozen[1], enc["toks"][1][[1, 3]], atol=0.05)
+    y, mask = torch.tensor(LABS), torch.zeros(4, spec.grid ** 2)
+    mask[:, :40] = 1
+    H.total_loss(heads["main"], toks, y, mask, torch.ones(5, 4, 2), torch.zeros(4, dtype=torch.long))[0].backward()
+    assert torch.isfinite(heads["loc_main"].A.grad).all() and heads["loc_main"].B.grad.abs().sum() > 0
+
+
 def test_lora_loc_must_reach_a_tap_layer(spec, root, tmp_path):
     spec.tap_layers = spec.detector.trunk.tap_layers = (12, 18)
     with pytest.raises(ValueError, match="không chạm"):
