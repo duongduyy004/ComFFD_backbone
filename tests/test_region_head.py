@@ -36,10 +36,9 @@ def root(data_root, tmp_path):
         for j, g in enumerate(H.REGIONS):
             lab[f"lab_{g}"] = lab[f"vis_{g}"] = [LABS[i % 4][j] for i in range(len(d))]
         lab.sample(frac=1, random_state=0).to_parquet(ff / f"e0/labels_rep_{sp}.parquet", index=False)
-        if sp == "train":
-            continue
         fk = raw[(raw.split == sp) & (raw.label == 1)].reset_index(drop=True)
         f = fk[[*H.KEY, "path"]].assign(status="ok", mask_path="")
+        f["real_path"] = [f"raw/{sp}/real/{q.tid}/{q.frame_idx:05d}.jpg" for q in fk.itertuples()]
         for j, g in enumerate(H.REGIONS):
             f[f"vis_{g}"] = [LABS[i % 4][j] for i in range(len(f))]
         for i, q in enumerate(fk.itertuples()):
@@ -66,7 +65,7 @@ def spec(tiny, tmp_path):
 
 def test_train_then_eval_test_split(spec, root, tmp_path):
     before = {k: v.clone() for k, v in spec.state_dict().items()}
-    kw = dict(epochs=2, per_epoch=8, batch_size=4, n_boot=5)
+    kw = dict(epochs=2, per_epoch=8, batch_size=4, fake_per_batch=2, n_boot=5)
     res = H.run_train(spec, root, tmp_path / "o", specialist_raw_sha="x", **kw)
     assert res["verdict"].startswith("too_small") and res["same_data"] is False and len(res["train_log"]) == 2
     assert all(torch.equal(v, before[k]) for k, v in spec.state_dict().items())  # specialist không đổi
@@ -77,11 +76,64 @@ def test_train_then_eval_test_split(spec, root, tmp_path):
         H.run_train(spec, root, tmp_path / "o", **kw)
     heads, ck = H.load_heads(tmp_path / "o/head.pt")
     assert ck["thresholds"] == list(res["metrics"]["thresholds"].values()) and ck["tap_layers"] == [12, 24]
+    assert torch.isfinite(ck["method_prior"]).all() and res["config"]["n_fake_train"] == 79
     again = H.predict_rep(spec, heads, H.load_rep(root, "val"), batch_size=4, device="cpu")
     pd.testing.assert_frame_equal(again, pd.read_parquet(tmp_path / "o/scores_rep_val.parquet"), check_exact=False, atol=1e-4)
     t = H.run_eval(spec, heads, ck, root, tmp_path / "o", "test", batch_size=4, n_boot=5)
     assert list(t["metrics"]["thresholds"].values()) == ck["thresholds"] and "gates" not in t
     assert json.loads((tmp_path / "o/result_test.json").read_text(encoding="utf-8"))["split"] == "test"
+
+
+def test_rep_only_training_still_works(spec, root, tmp_path):
+    (root / "ffpp/e0/labels_fake_train.parquet").unlink()
+    kw = dict(epochs=1, per_epoch=8, batch_size=4, n_boot=3)
+    with pytest.raises(FileNotFoundError, match="train_fake"):
+        H.run_train(spec, root, tmp_path / "a", **kw)
+    res = H.run_train(spec, root, tmp_path / "b", fake_per_batch=0, **kw)
+    assert res["config"]["n_fake_train"] == 0
+    assert not any(v for k, v in res["gates"].items() if "mask trung bình" in k)  # không có mốc thì không qua cổng
+
+
+def test_load_fake_rejects_images_outside_split(root):
+    p = root / "ffpp/e0/labels_fake_val.parquet"
+    d = pd.read_parquet(p)
+    d.loc[1, "path"] = pd.read_parquet(root / "ffpp/e0/labels_fake_test.parquet").path[1]
+    d.to_parquet(p, index=False)
+    with pytest.raises(LeakageError):
+        H.load_fake(root, "val")
+
+
+def test_shift_mask_and_center_crop_offset(root):
+    m = np.zeros((10, 8), np.uint8)
+    m[2:4, 3:5] = 255
+    a = H.shift_mask(m, 2, -1, (12, 9))
+    assert (a[1:3, 5:7] == 255).all() and (a == 255).sum() == 4 and (a[:, :2] == 128).all() and (a[9:] == 128).all()
+    f = root / "ffpp/manifest_raw.parquet"
+    raw = pd.read_parquet(f)
+    nt = raw.method == "NT"
+    raw.loc[nt, "src_w"] = 480 - 16  # nguồn bị cắt giữa 16 px
+    raw.loc[nt, "crop_y0"] = 5
+    raw.to_parquet(f, index=False)
+    d = H.load_fake(root, "val")
+    assert set(zip(d[d.method == "NT"].ox, d[d.method == "NT"].oy)) == {(8, 5)}
+    assert set(zip(d[d.method != "NT"].ox, d[d.method != "NT"].oy)) == {(0, 0)}
+
+
+def test_paired_fake_flips_everything(root):
+    d = H.load_fake(root, "train").iloc[:1]
+    a, b = (H.FakeData(d, 16, np.array([f]), paired=True)[0] for f in (False, True))
+    for k in ("img", "real"):
+        assert torch.equal(a[k].flip(-1), b[k])
+    for k in ("mask", "real_mask"):
+        assert torch.equal(a[k].view(16, 16).flip(-1).flatten(), b[k])
+    assert not torch.equal(a["img"], a["real"]) and torch.equal(a["mask"], a["real_mask"])
+
+
+def test_sample_by_method_is_even_and_covers_before_repeating():
+    d = pd.DataFrame({"method": ["NT"] * 50 + ["F2F"] * 4, "i": range(54)})
+    c = H.sample_by_method(d, 20, np.random.default_rng(0))
+    assert c.method.value_counts().to_dict() == {"NT": 10, "F2F": 10}
+    assert c[c.method == "NT"].i.is_unique and set(c[c.method == "F2F"].i) == {50, 51, 52, 53}
 
 
 def test_load_rep_guards(root):
@@ -230,22 +282,51 @@ def _scores(n=600, seed=0, good=True):
         d[f"lab_{g}"] = d[f"vis_{g}"] = y[:, j]
         d[f"z_{g}"] = rng.normal(size=n) + (3 * (y[:, j] == 1) if good else 0)
         d[f"real_{g}"], d[f"ctrl_{g}"] = rng.normal(size=n) - 3, rng.normal(size=n)
-    d["patch_auc"], d["patch_auc_ctrl"] = 0.9 + rng.normal(0, .01, n), 0.8
+    d["patch_auc"], d["patch_auc_ctrl"], d["patch_auc_prior"] = 0.9 + rng.normal(0, .01, n), 0.8, 0.85
     return d
 
 
 def test_evaluate_and_gate():
-    d = _scores()
+    d = _scores(1500)
     m = H.evaluate(d, d, n_boot=30)
-    assert all(H.gate(m).values()) and m["part_auc"] > 0.95 and 0.4 < m["control_part_auc"] < 0.6
-    assert m["f1"] > m["f1_all4"] and m["real_flagged"] < 0.05
-    bad = _scores(good=False)
-    bad["patch_auc"] = bad.patch_auc_ctrl  # chỉ biết vị trí: không được qua dù patch-AUC 0.8
-    g = list(H.gate(H.evaluate(bad, bad, n_boot=30)).values())
-    assert not g[0] and not g[1] and not g[4]
+    assert all(H.gate(m).values()), H.gate(m)
+    assert m["part_auc"] > 0.95 and 0.4 < m["control_part_auc"] < 0.6 and m["real_flagged"] < 0.08
+    name = {k: next(x for x in H.gate(m) if k in x) for k in ("trong method", "bACC", "cố định", "gốc NT vượt đối", "gốc F2F", "mouth")}
+    bad = _scores(1500, good=False)
+    bad["patch_auc"] = bad.patch_auc_ctrl  # chỉ biết vị trí: không được qua
+    fake = bad.copy()  # như NT thật: gần như chỉ mouth đổi, nên đoán bừa phải thua "luôn mouth"
+    fake[H.VIS] = [0, 0, 1, 0]
+    g = H.gate(H.evaluate(bad, fake, n_boot=30))
+    assert not any(g[v] for v in name.values())
+    one = d.copy()  # chỉ F2F kém: gộp method thì vẫn đẹp, cổng riêng phải bắt được
+    one.loc[one.method == "F2F", "patch_auc"] = 0.84  # hơn đối chứng 0.80 nhưng thua mask trung bình của method 0.85
+    g = H.gate(H.evaluate(d, one, n_boot=30))
+    assert not g[name["gốc F2F"]] and g[name["gốc NT vượt đối"]]
     fixed = H.evaluate(d, d, thresholds=np.full(4, 99.0), n_boot=5)
     assert fixed["f1"] == 0 and fixed["thresholds"]["eyes"] == 99.0
-    assert not any(list(H.gate({**m, "part_auc": float("nan"), "patch_fake_diff_ci": [float("nan")] * 2}).values())[i] for i in (0, 4))
+    nan = {**m, "part_auc": float("nan"), "cond_auc_min": float("nan"), "real_flagged": float("nan"), "fake_by_method": {}}
+    assert sum(H.gate(nan).values()) == 2
+
+
+def test_conditional_auc_catches_collapsed_scores():
+    d = _scores(1500)
+    y = d[H.LAB].to_numpy()
+    z = np.repeat(np.maximum(0, y).sum(1)[:, None], 4, 1) + np.random.default_rng(0).normal(0, .1, y.shape)
+    assert min(H.conditional_auc(y, d[[f"z_{r}" for r in H.REGIONS]].to_numpy()).values()) > 0.9
+    assert min(H.conditional_auc(y, z).values()) < 0.85  # mọi vùng cùng một điểm "độ giả"
+
+
+def test_calibrate_respects_real_budget_and_uses_fake():
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, (800, 4))
+    z = y * 2.0 + rng.normal(size=y.shape)
+    none = (np.zeros((0, 4), int), np.zeros((0, 4)))
+    for real in (rng.normal(1.0, 1, (500, 4)), np.full((500, 4), 0.7)):  # chồng lấn nhiều; và mọi điểm bằng nhau
+        t = H.calibrate(y, z, *none, real)
+        assert (real >= t).any(1).mean() <= H.REAL_BUDGET
+    base = H.calibrate(y, z, *none, np.zeros((0, 4)))
+    assert np.allclose(H.calibrate(y, z, *none, np.full((100, 4), -50.0)), base)  # real đã sạch: không nâng ngưỡng
+    assert (H.calibrate(y, z, y, z + 2, np.zeros((0, 4))) > base + 0.3).all()     # fake gốc có điểm cao hơn -> ngưỡng lên
 
 
 def test_small_cells_are_excluded_and_method_prior_does_not_count():

@@ -6,22 +6,27 @@ chính bản đồ đó (softmax) trừ ngữ cảnh toàn mặt. Vì vậy đi�
 Nhãn (E0, `preprocessing/ffpp_labels_e0.py`): `lab_*` = 1 bị dán, 0 không, -1 không rõ (bỏ khỏi loss và chỉ số).
 Mask là mask DÁN THẬT dựng lại từ `mask_path` (lưu trước khi làm mềm) và tham số trong manifest; xem `paste_mask`.
 
-Loss = vùng + MAP_WEIGHT * bản đồ:
+Dữ liệu train: rep + ảnh real cùng khung hình + fake gốc của FF++ train (`labels_fake_train`, nhãn `vis_*` theo ΔE), lấy đều
+theo method. Thêm fake gốc từ 24/12/2026: đầu chỉ học trên rep nêu sai vùng ở fake gốc NT. `--fake-per-batch 0` = bản cũ.
+
+Loss = vùng + MAP_WEIGHT * bản đồ, tính riêng cho rep và fake gốc rồi cộng:
 - vùng: BCE, trọng số theo (method, vùng, nhãn) để trong mỗi method hai lớp nặng bằng nhau. Không có bước này thì "đoán
   method" đã cho Part-AUC khoảng 0.70. Ảnh real vào train với cả 4 vùng = 0, trọng số REAL_WEIGHT.
 - bản đồ: hợp 4 bản đồ khớp mask dán; bản đồ của vùng nhãn 0 (và cả 4 bản đồ trên ảnh real) bị ép về 0.
 
-Đối chứng `control`: cùng kiến trúc, cùng nhãn và mask, nhưng train trên ảnh REAL cùng khung hình nên chỉ học được vị trí,
-giải phẫu và cách chọn vùng. Part-AUC của nó chấm trên ảnh real; patch-AUC chấm trên cùng ảnh với đầu chính.
+Đối chứng `control`: cùng kiến trúc, cùng nhãn và mask, nhưng train trên ảnh REAL cùng khung hình (mask của fake gốc được chuyển
+sang khung crop real) nên chỉ học được vị trí, giải phẫu và cách chọn vùng. Part-AUC của nó chấm trên ảnh real; patch-AUC chấm trên cùng ảnh với đầu chính.
+Đối chứng `method_prior`: mask trung bình của từng method trên fake gốc train; mạnh hơn `control` vì biết trước method.
 
 Quy tắc (chốt 24/12/2026, trước khi train): không chọn epoch, lr hay layer theo val; chấm epoch cuối. Số chính là Part-AUC
-TRONG TỪNG METHOD, chỉ lấy ô (method, vùng) có >= MIN_CELL ảnh mỗi lớp. Cổng: xem `gate`. Ngưỡng vùng fit trên FF++ val;
-bACC/F1 trên val dùng ngưỡng cross-fit theo tid. `eval --split test` chỉ báo cáo, dùng nguyên ngưỡng đã lưu.
+TRONG TỪNG METHOD, chỉ lấy ô (method, vùng) có >= MIN_CELL ảnh mỗi lớp. Cổng: xem `gate` (bản 2, sửa SAU khi xem kết quả
+lần train đầu, trước lần train này). Ngưỡng vùng fit trên FF++ val (rep, fake gốc, và trần tỉ lệ ảnh real bị nêu vùng, xem
+`calibrate`); mọi chỉ số cần ngưỡng trên val đều cross-fit theo tid. `eval --split test` chỉ báo cáo, dùng nguyên ngưỡng đã lưu.
 
 Chạy từ `detector/`:
     python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root <data_root>
-    python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321 --split test --data-root <data_root>
-Cần `<data_root>/ffpp/e0/`. Trạng thái: chỉ mới test trên CPU với CLIP tí hon; chưa chạy với trọng số thật.
+    python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321_fake16 --split test --data-root <data_root>
+Cần `<data_root>/ffpp/e0/` (gồm phần `train_fake`). Trạng thái: chỉ mới test trên CPU với CLIP tí hon; bản có fake gốc chưa chạy với trọng số thật.
 """
 from __future__ import annotations
 
@@ -53,9 +58,11 @@ KEY = ["tid", "frame_idx", "method"]
 LAB, VIS = [f"lab_{r}" for r in REGIONS], [f"vis_{r}" for r in REGIONS]
 MASK_POS, MASK_NEG = 0.5, 0.05    # patch bị thay / sạch; ở giữa thì bỏ
 MAX_CELL_WEIGHT = 10.0            # trần trọng số cho ô (method, vùng, nhãn) hiếm
-REAL_WEIGHT, MAP_WEIGHT = 0.5, 0.5
+REAL_WEIGHT, MAP_WEIGHT, FAKE_WEIGHT = 0.5, 0.5, 1.0
 MIN_CELL = 30
-GATE = {"part_auc": 0.80, "part_bacc": 0.70, "max_spearman": 0.50, "control_max": 0.60}
+GATE = {"part_auc": 0.80, "part_bacc": 0.70, "control_max": 0.60, "cond_auc": 0.75, "real_flagged": 0.08}
+REAL_BUDGET = 0.07                # ngưỡng nhắm dưới trần của cổng một chút
+PARTIAL_METHODS = ("NT", "F2F")   # method không đổi cả mặt: chỉ ở đây mới kiểm được khả năng phân biệt vùng
 MIN_TRAIN, MIN_VAL = 2000, 500
 
 
@@ -96,8 +103,9 @@ def _labels(data_root, split: str, kind: str) -> pd.DataFrame:
     d = ffpp.ffpp_dir(data_root) / "e0"
     p = d / f"labels_{kind}_{split}.parquet"
     if not p.exists():
-        raise FileNotFoundError(f"Không thấy {p}: chạy preprocessing/ffpp_labels_e0.py")
-    done = d / "_state" / split / "complete.json"
+        extra = " --splits train_fake" if (split, kind) == ("train", "fake") else ""
+        raise FileNotFoundError(f"Không thấy {p}: chạy preprocessing/ffpp_labels_e0.py{extra}")
+    done = d / "_state" / ("train_fake" if (split, kind) == ("train", "fake") else split) / "complete.json"
     if done.exists() and json.loads(done.read_text(encoding="utf-8")).get("limit") is not None:
         raise ValueError(f"{p.name} là bản chạy thử --limit: chạy lại ffpp_labels_e0.py không có --limit")
     out = pd.read_parquet(p)
@@ -137,11 +145,31 @@ def load_rep(data_root, split: str) -> pd.DataFrame:
 
 
 def load_fake(data_root, split: str) -> pd.DataFrame:
-    """Fake gốc căn được với real, nhãn `vis_*` và mask pixel (255 đổi, 0 không, 128 không biết)."""
+    """Fake gốc căn được với real, nhãn `vis_*` và mask pixel (255 đổi, 0 không, 128 không biết).
+    `ox`, `oy`: vị trí góc crop fake trong khung crop real (F2F/NT bị cắt giữa theo chiều rộng nguồn)."""
     _guard(split)
     root, d = ffpp.ffpp_dir(data_root), _labels(data_root, split, "fake")
     d = d[d.status == "ok"].reset_index(drop=True)
-    return d.assign(path=[root / p for p in d.path], mask_path=[root / p for p in d.mask_path])
+    raw = ffpp.frames(data_root, "ffpp", split)
+    raw = raw.assign(path=[p.relative_to(root).as_posix() for p in raw.path]).set_index("path")
+    if not raw.index.is_unique or not set(d.path) | set(d.real_path) <= set(raw.index):
+        raise LeakageError(f"nhãn fake {split} có ảnh ngoài split {split} của manifest_raw")
+    f, r = raw.loc[d.path].reset_index(), raw.loc[d.real_path].reset_index()
+    if (f.label.astype(int) != 1).any() or (r.label.astype(int) != 0).any():
+        raise ValueError(f"nhãn fake {split}: cột path/real_path không đúng loại ảnh")
+    return d.assign(path=[root / p for p in d.path], real_path=[root / p for p in d.real_path],
+                    mask_path=[root / p for p in d.mask_path],
+                    ox=(f.crop_x0 + (r.src_w - f.src_w) // 2 - r.crop_x0).astype(int), oy=(f.crop_y0 - r.crop_y0).astype(int))
+
+
+def shift_mask(m: np.ndarray, ox: int, oy: int, shape: tuple[int, int]) -> np.ndarray:
+    """Mask trên khung crop fake -> khung crop real; phần fake không phủ là 128."""
+    out = np.full(shape, 128, np.uint8)
+    (h, w), (H_, W_) = m.shape, shape
+    y0, x0, y1, x1 = max(0, oy), max(0, ox), min(H_, oy + h), min(W_, ox + w)
+    if y1 > y0 and x1 > x0:
+        out[y0:y1, x0:x1] = m[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+    return out
 
 
 def _grid(m: np.ndarray, grid: int) -> torch.Tensor:
@@ -153,7 +181,7 @@ class RepData(Dataset):
 
     def __init__(self, df: pd.DataFrame, grid: int, flip: np.ndarray | None = None):
         self.rows = df[["path", "real_path", "mask_path", "scale", "blur1_k", "blur2_k", "blur2_sigma"]].to_dict("records")
-        self.y = df[LAB].to_numpy(np.int64)
+        self.y = np.array(df[LAB], np.int64)
         self.m = np.array([METHODS.index(v) for v in df.method])
         self.grid, self.flip = grid, flip
 
@@ -171,18 +199,41 @@ class RepData(Dataset):
         return {"rep": rep, "real": real, "mask": mask, "y": torch.from_numpy(self.y[i]), "m": int(self.m[i])}
 
 
+def _grid3(m: np.ndarray, grid: int) -> torch.Tensor:
+    """Lưới của mask 255/0/128; patch chạm phần không biết được coi như ở giữa nên bị bỏ."""
+    g = _grid(m == 255, grid)
+    g[_grid(m == 128, grid) > 0] = 0.25
+    return g
+
+
 class FakeData(Dataset):
-    def __init__(self, df: pd.DataFrame, grid: int):
-        self.path, self.mask, self.grid = list(df.path), list(df.mask_path), grid
+    """Fake gốc. `paired`: thêm ảnh real cùng khung hình và mask trên khung crop real (cho đối chứng lúc train)."""
+
+    def __init__(self, df: pd.DataFrame, grid: int, flip: np.ndarray | None = None, paired: bool = False):
+        self.rows = df[["path", "mask_path", *(["real_path", "ox", "oy"] if paired else [])]].to_dict("records")
+        self.y = np.array(df[VIS], np.int64)
+        self.m = np.array([METHODS.index(v) for v in df.method])
+        self.grid, self.flip, self.paired = grid, flip, paired
 
     def __len__(self) -> int:
-        return len(self.path)
+        return len(self.rows)
 
     def __getitem__(self, i: int) -> dict:
-        m = io_utils.read_image(self.mask[i])[:, :, 0]
-        g = _grid(m == 255, self.grid)
-        g[_grid(m == 128, self.grid) > 0] = 0.25  # patch chạm phần không biết: coi như ở giữa nên bị bỏ
-        return {"img": eval_transform(io_utils.read_image(self.path[i])), "mask": g}
+        r = self.rows[i]
+        m = io_utils.read_image(r["mask_path"])[:, :, 0]
+        out = {"img": eval_transform(io_utils.read_image(r["path"])), "mask": _grid3(m, self.grid),
+               "y": torch.from_numpy(self.y[i]), "m": int(self.m[i])}
+        if self.paired:
+            real = io_utils.read_image(r["real_path"])
+            out |= {"real": eval_transform(real), "real_mask": _grid3(shift_mask(m, r["ox"], r["oy"], real.shape[:2]), self.grid)}
+        if self.flip is not None and self.flip[i]:
+            for k in ("img", "real"):
+                if k in out:
+                    out[k] = out[k].flip(-1)
+            for k in ("mask", "real_mask"):
+                if k in out:
+                    out[k] = out[k].view(self.grid, self.grid).flip(-1).flatten()
+        return out
 
 
 # ---------------------------------------------------------------- mô hình
@@ -217,10 +268,10 @@ class SpatialRegionEvidenceHead(nn.Module):
         return z, maps
 
 
-def cell_weights(df: pd.DataFrame) -> torch.Tensor:
+def cell_weights(df: pd.DataFrame, cols: list[str] = LAB) -> torch.Tensor:
     """[method, vùng, nhãn]: 0.5 / P(nhãn | method, vùng), chặn trên MAX_CELL_WEIGHT; ô rỗng = 0."""
     w = torch.zeros(len(METHODS), len(REGIONS), 2)
-    y, m = df[LAB].to_numpy(), df.method.to_numpy()
+    y, m = df[cols].to_numpy(), df.method.to_numpy()
     for i, name in enumerate(METHODS):
         for j in range(len(REGIONS)):
             v = y[m == name, j]
@@ -250,24 +301,40 @@ def map_loss(maps: torch.Tensor, mask: torch.Tensor | None, y: torch.Tensor) -> 
     return 0.5 * ce.mean() + off
 
 
-def total_loss(head, toks, y, mask, weights, m, real_toks=None) -> tuple[torch.Tensor, dict]:
-    """real_toks: ảnh real thật sự (đầu chính); None với đối chứng."""
-    b = len(y)
-    if real_toks is not None:  # cùng một forward để BatchNorm thấy cả hai loại ảnh
-        toks = [torch.cat([a, c]) for a, c in zip(toks, real_toks)]
-    z, maps = head(toks)
-    w = weights[m[:, None], torch.arange(y.shape[1], device=y.device), y.clamp(min=0)]
-    lr_, lm = region_loss(z[:b], y, w), map_loss(maps[:b], mask, y)
+def total_loss(head, toks, y, mask, weights, m, real_toks=None, extra=None) -> tuple[torch.Tensor, dict]:
+    """real_toks: ảnh real thật sự (đầu chính); None với đối chứng.
+    extra: (token, y, mask, weights, m) của fake gốc, cộng với trọng số FAKE_WEIGHT."""
+    sets = [(toks, y, mask, weights, m, 1.0)] + ([(*extra, FAKE_WEIGHT)] if extra is not None else [])
+    groups = [s[0] for s in sets] + ([real_toks] if real_toks is not None else [])
+    # cùng một forward để BatchNorm thấy mọi loại ảnh
+    z, maps = head([torch.cat(layer) for layer in zip(*groups)])
+    sizes = [len(g[0]) for g in groups]
+    zs, ms = z.split(sizes), maps.split(sizes)
+    lr_ = lm = 0.0
+    for zi, mi, (_, yi, ki, wi, me, scale) in zip(zs, ms, sets):
+        w = wi[me[:, None], torch.arange(yi.shape[1], device=yi.device), yi.clamp(min=0)]
+        lr_, lm = lr_ + scale * region_loss(zi, yi, w), lm + scale * map_loss(mi, ki, yi)
     if real_toks is not None:
-        zero = torch.zeros_like(y)
-        lr_ = lr_ + REAL_WEIGHT * region_loss(z[b:], zero, torch.ones_like(z[b:]))
-        lm = lm + REAL_WEIGHT * map_loss(maps[b:], None, zero)
+        zero = torch.zeros(zs[-1].shape, dtype=torch.long, device=z.device)
+        lr_ = lr_ + REAL_WEIGHT * region_loss(zs[-1], zero, torch.ones_like(zs[-1]))
+        lm = lm + REAL_WEIGHT * map_loss(ms[-1], None, zero)
     return lr_ + MAP_WEIGHT * lm, {"region": float(lr_.detach()), "map": float(lm.detach())}
 
 
 # ---------------------------------------------------------------- train và suy luận
-def fit(spec, df: pd.DataFrame, *, epochs: int, per_epoch: int, batch_size: int, lr: float, weight_decay: float,
-        seed: int, device, num_workers: int = 0) -> tuple[nn.ModuleDict, list[dict]]:
+def sample_by_method(df: pd.DataFrame, n: int, rng: np.random.Generator) -> pd.DataFrame:
+    """n dòng, đều theo method, thứ tự trộn; method ít ảnh hơn phần của nó thì lặp lại (đi hết rồi mới lặp)."""
+    idx = [np.flatnonzero(df.method.to_numpy() == m) for m in METHODS]
+    idx = [i for i in idx if len(i)]
+    k = math.ceil(n / len(idx))
+    pick = [np.concatenate([rng.permutation(i) for _ in range(math.ceil(k / len(i)))])[:k] for i in idx]
+    return df.iloc[rng.permutation(np.concatenate(pick))[:n]].reset_index(drop=True)
+
+
+def fit(spec, df: pd.DataFrame, fake: pd.DataFrame | None, *, epochs: int, per_epoch: int, batch_size: int,
+        fake_per_batch: int, lr: float, weight_decay: float, seed: int, device,
+        num_workers: int = 0) -> tuple[nn.ModuleDict, list[dict], torch.Tensor]:
+    """(hai đầu, log, mask trung bình theo method trên fake gốc train [method, patch]; NaN nếu không dùng fake gốc)."""
     n = min(per_epoch, len(df))
     if n < batch_size:
         raise ValueError(f"cần ít nhất {batch_size} rep train mỗi epoch, có {n}")
@@ -275,6 +342,9 @@ def fit(spec, df: pd.DataFrame, *, epochs: int, per_epoch: int, batch_size: int,
     heads = nn.ModuleDict({k: SpatialRegionEvidenceHead(spec.dim, len(spec.tap_layers), spec.grid)
                            for k in ("main", "control")}).to(device)
     weights = cell_weights(df).to(device)
+    use_fake = fake is not None and fake_per_batch > 0
+    fweights = cell_weights(fake, VIS).to(device) if use_fake else None
+    psum, pcnt = torch.zeros(2, len(METHODS), spec.grid ** 2)
     decay = [p for p in heads.parameters() if p.ndim >= 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": weight_decay},
                              {"params": [p for p in heads.parameters() if p.ndim < 2], "weight_decay": 0.0}], lr=lr)
@@ -290,13 +360,30 @@ def fit(spec, df: pd.DataFrame, *, epochs: int, per_epoch: int, batch_size: int,
         loader = DataLoader(RepData(part, spec.grid, rng.random(n) < 0.5), batch_size=batch_size, drop_last=True,
                             **loader_kwargs(num_workers, device, seed + ep))
         sums: dict = {}
-        for b in progress.bar(loader, desc=f"region_head {ep + 1}/{epochs}", unit="batch", leave=False):
+        if use_fake:
+            nf = len(loader) * fake_per_batch
+            floader = DataLoader(FakeData(sample_by_method(fake, nf, rng), spec.grid, rng.random(nf) < 0.5, paired=True),
+                                 batch_size=fake_per_batch, **loader_kwargs(num_workers, device, seed + 1000 + ep))
+            pairs = zip(loader, floader)
+        else:
+            pairs = ((b, None) for b in loader)
+        for b, fb in progress.bar(pairs, desc=f"region_head {ep + 1}/{epochs}", unit="batch", leave=False, total=len(loader)):
             y, mask, m = (b[k].to(device, non_blocking=True) for k in ("y", "mask", "m"))
             k = len(y)
-            toks = spec(torch.cat([b["rep"], b["real"]]).to(device, non_blocking=True))["patch_layers"]
-            rep, real = [t[:k] for t in toks], [t[k:] for t in toks]
-            loss, d1 = total_loss(heads["main"], rep, y, mask, weights, m, real_toks=real)
-            lc, d2 = total_loss(heads["control"], real, y, mask, weights, m)  # không chung tham số: train độc lập
+            imgs = [b["rep"], b["real"]] + ([fb["img"], fb["real"]] if fb is not None else [])
+            toks = spec(torch.cat(imgs).to(device, non_blocking=True))["patch_layers"]
+            rep, real = [t[:k] for t in toks], [t[k:2 * k] for t in toks]
+            ex_main = ex_ctrl = None
+            if fb is not None:
+                q = len(fb["y"])
+                fy, fm, fk, fr = (fb[v].to(device, non_blocking=True) for v in ("y", "m", "mask", "real_mask"))
+                ex_main = ([t[2 * k:2 * k + q] for t in toks], fy, fk, fweights, fm)
+                ex_ctrl = ([t[2 * k + q:] for t in toks], fy, fr, fweights, fm)
+                known = ((fb["mask"] >= MASK_POS) | (fb["mask"] <= MASK_NEG)).float()
+                psum.index_add_(0, fb["m"], (fb["mask"] >= MASK_POS).float())
+                pcnt.index_add_(0, fb["m"], known)
+            loss, d1 = total_loss(heads["main"], rep, y, mask, weights, m, real_toks=real, extra=ex_main)
+            lc, d2 = total_loss(heads["control"], real, y, mask, weights, m, extra=ex_ctrl)  # không chung tham số
             opt.zero_grad(set_to_none=True)
             (loss + lc).backward()
             for h in heads.values():
@@ -310,7 +397,8 @@ def fit(spec, df: pd.DataFrame, *, epochs: int, per_epoch: int, batch_size: int,
         if not all(np.isfinite(list(sums.values()))):
             raise FloatingPointError(f"loss không hữu hạn ở epoch {ep + 1}: {sums}")
         log.append({"epoch": ep + 1, "step": step, **sums})
-    return heads.eval(), log
+    prior = psum / pcnt.clamp(min=1) if use_fake else torch.full_like(psum, float("nan"))
+    return heads.eval(), log, prior
 
 
 def _patch_auc(mask: np.ndarray, score: np.ndarray) -> float:
@@ -345,15 +433,17 @@ def predict_rep(spec, heads, df, *, batch_size: int, device, num_workers: int = 
 
 
 @torch.no_grad()
-def predict_fake(spec, heads, df, *, batch_size: int, device, num_workers: int = 0) -> pd.DataFrame:
-    out = []
+def predict_fake(spec, heads, df, prior: torch.Tensor, *, batch_size: int, device, num_workers: int = 0) -> pd.DataFrame:
+    out, prior = [], prior.cpu().numpy()
     loader = DataLoader(FakeData(df, spec.grid), batch_size=batch_size, **loader_kwargs(num_workers, device))
     for b in progress.bar(loader, desc="chấm fake gốc", unit="batch", leave=False):
         toks = spec(b["img"].to(device))["patch_layers"]
         z, maps = heads["main"](toks)
         z, u, uc = z.cpu().numpy(), _union(maps), _union(heads["control"](toks)[1])
         out += [{**{f"z_{r}": float(z[i, j]) for j, r in enumerate(REGIONS)}, "patch_auc": _patch_auc(mask, u[i]),
-                 "patch_auc_ctrl": _patch_auc(mask, uc[i])} for i, mask in enumerate(b["mask"].numpy())]
+                 "patch_auc_ctrl": _patch_auc(mask, uc[i]),
+                 "patch_auc_prior": _patch_auc(mask, prior[int(b["m"][i])]) if np.isfinite(prior).all() else float("nan")}
+                for i, mask in enumerate(b["mask"].numpy())]
     return pd.concat([df[[*KEY, *VIS]].reset_index(drop=True), pd.DataFrame(out)], axis=1)
 
 
@@ -418,35 +508,79 @@ def fit_thresholds(y, s) -> np.ndarray:
     return np.array(out)
 
 
-def crossfit_pred(y, s, tid, folds: int = 5, seed: int = 0) -> np.ndarray:
-    """Dự đoán 0/1 với ngưỡng fit trên các tid khác."""
-    u, inv = np.unique(np.asarray(tid), return_inverse=True)
-    f = (np.random.default_rng(seed).permutation(len(u)) % folds)[inv]
-    p = np.zeros(y.shape, int)
-    for k in np.unique(f):
-        p[f == k] = s[f == k] >= fit_thresholds(y[f != k], s[f != k])
-    return p
+def calibrate(y, z, yf, zf, real) -> np.ndarray:
+    """Ngưỡng từng vùng từ rep (y, z), fake gốc (yf, zf) và ảnh real.
+
+    1. Mỗi vùng: tối đa bACC trung bình của rep và fake gốc (fake chỉ tham gia khi có >= MIN_CELL ảnh mỗi lớp).
+    2. Cộng cùng một lượng vào cả 4 ngưỡng, nhỏ nhất đủ để tỉ lệ ảnh real bị nêu ít nhất một vùng <= REAL_BUDGET."""
+    thr = fit_thresholds(y, z)
+    for j in range(y.shape[1]):
+        v = yf[:, j] if len(yf) else np.zeros(0)
+        if min((v == 1).sum(), (v == 0).sum()) < MIN_CELL or not 0 < (y[y[:, j] >= 0, j]).mean() < 1:
+            continue
+        sets = [(z[y[:, j] == c, j], zf[v == c, j]) for c in (1, 0)]
+        g = np.unique(np.quantile(np.concatenate([a for s in sets for a in s]), np.linspace(0.02, 0.98, 97)))
+        thr[j] = max(g, key=lambda t: sum((a >= t).mean() for a in sets[0]) + sum((a < t).mean() for a in sets[1]))
+    if len(real):
+        over = np.sort((real - thr).max(1))[::-1]       # ảnh real i bị nêu khi over[i] >= lượng cộng thêm
+        k = int(REAL_BUDGET * len(over))                # được phép nêu tối đa k ảnh
+        if over[min(k, len(over) - 1)] >= 0:
+            thr = thr + np.nextafter(over[min(k, len(over) - 1)], np.inf) + 1e-6
+    return thr
+
+
+def crossfit(rep: tuple, fake: tuple, real: tuple, folds: int = 5, seed: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Dự đoán 0/1 cho (rep, fake, real) với ngưỡng hiệu chỉnh trên các tid khác. rep/fake = (y, z, tid), real = (z, tid)."""
+    u = np.unique(np.concatenate([rep[2], fake[2], real[1]]))
+    fold = dict(zip(u, np.random.default_rng(seed).permutation(len(u)) % folds))
+    a, b, c = (np.array([fold[t] for t in v], int) for v in (rep[2], fake[2], real[1]))
+    out = [np.zeros(v.shape, int) for v in (rep[1], fake[1], real[0])]
+    for k in range(folds):
+        t = calibrate(rep[0][a != k], rep[1][a != k], fake[0][b != k], fake[1][b != k], real[0][c != k])
+        for o, s, f in zip(out, (rep[1], fake[1], real[0]), (a, b, c)):
+            o[f == k] = s[f == k] >= t
+    return tuple(out)
+
+
+def sample_f1(y, p) -> np.ndarray:
+    """F1 từng ảnh, bỏ vùng -1; NaN nếu ảnh không có vùng dương."""
+    pos, q = y == 1, (p == 1) & (y >= 0)
+    n = q.sum(1) + pos.sum(1)
+    return np.where(pos.any(1), 2 * (q & pos).sum(1) / np.maximum(1, n), np.nan)
+
+
+def conditional_auc(y, s, min_cell: int = MIN_CELL) -> dict[str, float]:
+    """AUC của vùng a khi nhãn vùng b cố định ở 0 hoặc 1. Điểm các vùng sụp thành một thì các số này về gần 0.5 hoặc thấp hơn."""
+    out = {}
+    for a in range(y.shape[1]):
+        for b in range(y.shape[1]):
+            for v in (0, 1):
+                q = (y[:, a] >= 0) & (y[:, b] == v)
+                if a != b and min((y[q, a] == 1).sum(), (y[q, a] == 0).sum()) >= min_cell:
+                    out[f"{REGIONS[a]}|{REGIONS[b]}={v}"] = _auc(y[q, a], s[q, a])
+    return out
 
 
 def bacc_f1(y, p) -> dict:
     """bACC trung bình 4 vùng; F1 theo ảnh và mốc luôn đoán 4 vùng (bỏ vùng -1, bỏ ảnh không có vùng dương)."""
     ba = [((p[y[:, j] == 1, j] == 1).mean() + (p[y[:, j] == 0, j] == 0).mean()) / 2
           if (y[:, j] == 1).any() and (y[:, j] == 0).any() else np.nan for j in range(y.shape[1])]
-    k, pos = y >= 0, y == 1
-    use = pos.any(1)
-    f1 = lambda q: float((2 * (q & pos).sum(1) / np.maximum(1, (q & k).sum(1) + pos.sum(1)))[use].mean()) if use.any() else float("nan")  # noqa: E731
-    full = k.all(1)
-    return {"part_bacc": _nanmean(ba), "f1": f1(p == 1), "f1_all4": f1(np.ones_like(pos)),
+    full = (y >= 0).all(1)
+    return {"part_bacc": _nanmean(ba), "f1": _nanmean(sample_f1(y, p)), "f1_all4": _nanmean(sample_f1(y, np.ones_like(y))),
             "exact": float((p[full] == y[full]).all(1).mean()) if full.any() else float("nan")}
 
 
 def gate(m: dict) -> dict[str, bool]:
-    """Cổng Pha 2 trên FF++ val. NaN -> không đạt."""
+    """Cổng Pha 2 bản 2 trên FF++ val. NaN -> không đạt."""
+    lo = lambda meth, k: m["fake_by_method"].get(meth, {}).get(k, [float("nan")])[0] > 0  # noqa: E731
     return {f"Part-AUC trong method >= {GATE['part_auc']}": m["part_auc"] >= GATE["part_auc"],
             f"Part-bACC >= {GATE['part_bacc']}": m["part_bacc"] >= GATE["part_bacc"],
-            f"Spearman giữa các vùng < {GATE['max_spearman']}": m["max_spearman"] < GATE["max_spearman"],
+            f"AUC từng vùng khi cố định vùng khác >= {GATE['cond_auc']} (nhỏ nhất)": m["cond_auc_min"] >= GATE["cond_auc"],
             f"Đối chứng real <= {GATE['control_max']}": m["control_part_auc"] <= GATE["control_max"],
-            "Patch-AUC fake gốc vượt đối chứng vị trí (cận dưới CI > 0)": m["patch_fake_diff_ci"][0] > 0}
+            f"Ảnh real bị nêu vùng < {GATE['real_flagged']}": m["real_flagged"] < GATE["real_flagged"],
+            **{f"Patch-AUC fake gốc {x} vượt đối chứng vị trí và mask trung bình của method (cận dưới CI > 0)":
+               lo(x, "diff_ctrl_ci") and lo(x, "diff_prior_ci") for x in PARTIAL_METHODS},
+            "F1 vùng trên fake gốc NT vượt luôn đoán mouth (cận dưới CI > 0)": lo("NT", "f1_vs_mouth_ci")}
 
 
 def evaluate(rep: pd.DataFrame, fake: pd.DataFrame, thresholds: np.ndarray | None = None, n_boot: int = 500,
@@ -460,9 +594,15 @@ def evaluate(rep: pd.DataFrame, fake: pd.DataFrame, thresholds: np.ndarray | Non
     old = np.array([[r in parse_gt_regions(v) for r in REGIONS] for v in rep.regions], int)
     vis = rep[VIS].to_numpy(int)
     rho = np.array([[spearmanr(z[:, i], z[:, j])[0] for j in range(4)] for i in range(4)])
-    pred = crossfit_pred(y, z, tid) if thresholds is None else (z >= thresholds).astype(int)
-    thr = fit_thresholds(y, z) if thresholds is None else np.asarray(thresholds)
-    one_real = ~rep.duplicated(["tid", "frame_idx"]).to_numpy()  # nhiều rep chung một ảnh real
+    one = ~rep.duplicated(["tid", "frame_idx"]).to_numpy()  # nhiều rep chung một ảnh real
+    vf, zf, mf, tf = fake[VIS].to_numpy(int), g(fake, "z"), fake.method.to_numpy(), fake.tid.to_numpy()
+    if thresholds is None:
+        thr = calibrate(y, z, vf, zf, real[one])
+        pred, pf, pr = crossfit((y, z, tid), (vf, zf, tf), (real[one], tid[one]))
+    else:
+        thr = np.asarray(thresholds)
+        pred, pf, pr = ((s >= thr).astype(int) for s in (z, zf, real[one]))
+    cond = conditional_auc(y, z, min_cell)
     out = {"n_rep": len(rep), "n_tid": int(rep.tid.nunique()), "part_auc": auc, "cells": tab,
            "part_auc_ci95": boot_ci(lambda i: within_auc(y[i], z[i], meth[i], use)[0], tid, n_boot),
            "control_part_auc": within_auc(y, ctrl, meth, use)[0],
@@ -470,17 +610,27 @@ def evaluate(rep: pd.DataFrame, fake: pd.DataFrame, thresholds: np.ndarray | Non
            "part_auc_old_labels": within_auc(old, z, meth, cells(old, meth, min_cell))[0],
            "part_auc_vis_labels": within_auc(vis, z, meth, cells(vis, meth, min_cell))[0],
            "part_auc_by_r": {f"{r:g}": _nanmean(pooled_auc(y[rep.r == r], z[rep.r == r])) for r in sorted(rep.r.unique())},
-           "max_spearman": float(np.max(rho[np.triu_indices(4, 1)])), **bacc_f1(y, pred),
+           "max_spearman": float(np.max(rho[np.triu_indices(4, 1)])), "cond_auc": cond,
+           "cond_auc_min": min(cond.values()) if cond else float("nan"), **bacc_f1(y, pred),
            "thresholds": dict(zip(REGIONS, thr.tolist())),
-           "real_flagged": float((real[one_real] >= thr).any(1).mean()),
+           "real_flagged": float(pr.any(1).mean()),
            "patch_rep": _nanmean(rep.patch_auc), "patch_rep_ctrl": _nanmean(rep.patch_auc_ctrl)}
-    d = (fake.patch_auc - fake.patch_auc_ctrl).to_numpy(float)
-    vf, zf, mf = fake[VIS].to_numpy(int), g(fake, "z"), fake.method.to_numpy()
+    ci = lambda v, t: boot_ci(lambda i: _nanmean(v[i]), t, n_boot)  # noqa: E731
+    by, mouth = {}, np.tile([int(r == "mouth") for r in REGIONS], (len(fake), 1))
+    for x in METHODS:
+        q = mf == x
+        if not q.any():
+            continue
+        pa, pc, pp = (fake[c].to_numpy(float)[q] for c in ("patch_auc", "patch_auc_ctrl", "patch_auc_prior"))
+        f1, f1m = sample_f1(vf[q], pf[q]), sample_f1(vf[q], mouth[q])
+        s = bacc_f1(vf[q], pf[q])
+        by[x] = {"n": int(q.sum()), "patch": _nanmean(pa), "patch_ctrl": _nanmean(pc), "patch_prior": _nanmean(pp),
+                 "diff_ctrl_ci": ci(pa - pc, tf[q]), "diff_prior_ci": ci(pa - pp, tf[q]),
+                 "f1": s["f1"], "f1_all4": s["f1_all4"], "f1_mouth": _nanmean(f1m), "f1_vs_mouth_ci": ci(f1 - f1m, tf[q]),
+                 "exact": s["exact"], "named": dict(zip(REGIONS, pf[q].mean(0).tolist())),
+                 "changed": {r: _nanmean((vf[q][:, j] == 1)[vf[q][:, j] >= 0]) for j, r in enumerate(REGIONS)}}
     out |= {"n_fake": len(fake), "patch_fake": _nanmean(fake.patch_auc), "patch_fake_ctrl": _nanmean(fake.patch_auc_ctrl),
-            "patch_fake_diff_ci": boot_ci(lambda i: _nanmean(d[i]), fake.tid, n_boot) if len(fake) else [float("nan")] * 2,
-            "patch_fake_by_method": {m: [_nanmean(fake.patch_auc[mf == m]), _nanmean(fake.patch_auc_ctrl[mf == m])]
-                                     for m in METHODS if (mf == m).any()},
-            "fake_region_auc": within_auc(vf, zf, mf, cells(vf, mf, min_cell))[1]}
+            "fake_by_method": by, "fake_region_auc": within_auc(vf, zf, mf, cells(vf, mf, min_cell))[1]}
     return out
 
 
@@ -500,38 +650,50 @@ def _markdown(split: str, m: dict, meta: dict) -> str:
           f"| Part-bACC | {f(m['part_bacc'])} | 0.5000 |",
           f"| F1 theo ảnh | {f(m['f1'])} | {f(m['f1_all4'])} (đoán 4 vùng) |",
           f"| Đúng cả tập vùng (ảnh rõ 4 vùng) | {f(m['exact'])} | - |",
-          f"| Spearman lớn nhất giữa hai vùng | {f(m['max_spearman'])} | - |",
+          f"| AUC từng vùng khi cố định vùng khác, nhỏ nhất | {f(m['cond_auc_min'])} | - |",
+          f"| Spearman lớn nhất giữa hai vùng (không còn là cổng) | {f(m['max_spearman'])} | - |",
           f"| Ảnh real bị nêu ít nhất một vùng | {f(m['real_flagged'])} | - |",
           f"| Patch-AUC trên rep | {f(m['patch_rep'])} | {f(m['patch_rep_ctrl'])} |",
-          f"| Patch-AUC trên fake gốc | {f(m['patch_fake'])} | {f(m['patch_fake_ctrl'])} (CI hiệu [{f(m['patch_fake_diff_ci'][0])}, {f(m['patch_fake_diff_ci'][1])}]) |",
+          f"| Patch-AUC trên fake gốc | {f(m['patch_fake'])} | {f(m['patch_fake_ctrl'])} |",
           "", f"Part-AUC theo method × vùng (ô dưới {MIN_CELL} ảnh mỗi lớp để trống):", "",
           "| method | " + " | ".join(REGIONS) + " |", "|---|" + "---:|" * len(REGIONS)]
     L += [f"| {k} | " + " | ".join(f(v.get(r)) for r in REGIONS) + " |" for k, v in m["cells"].items()]
     L += ["", "Part-AUC theo độ đậm r: " + ", ".join(f"r={k}: {f(v)}" for k, v in m["part_auc_by_r"].items()), "",
-          "Fake gốc:", "", "| method | patch-AUC | đối chứng | " + " | ".join(f"AUC {r}" for r in REGIONS) + " |",
-          "|---|---:|---:|" + "---:|" * len(REGIONS)]
-    L += [f"| {k} | {f(a)} | {f(b)} | " + " | ".join(f(m["fake_region_auc"].get(k, {}).get(r)) for r in REGIONS) + " |"
-          for k, (a, b) in m["patch_fake_by_method"].items()]
+          "## Fake gốc (nhãn ΔE)", "", "Định vị (patch-AUC); hiệu là đầu vùng trừ mốc, CI 95%:", "",
+          "| method | n | đầu vùng | đối chứng vị trí | mask trung bình method | hiệu với đối chứng | hiệu với mask trung bình |",
+          "|---|---:|---:|---:|---:|---:|---:|"]
+    c = lambda v: f"[{f(v[0])}, {f(v[1])}]"  # noqa: E731
+    L += [f"| {k} | {v['n']} | {f(v['patch'])} | {f(v['patch_ctrl'])} | {f(v['patch_prior'])} | {c(v['diff_ctrl_ci'])} | "
+          f"{c(v['diff_prior_ci'])} |" for k, v in m["fake_by_method"].items()]
+    L += ["", "Nêu vùng:", "", "| method | F1 | luôn mouth | luôn 4 vùng | hiệu với mouth | đúng cả tập |",
+          "|---|---:|---:|---:|---:|---:|"]
+    L += [f"| {k} | {f(v['f1'])} | {f(v['f1_mouth'])} | {f(v['f1_all4'])} | {c(v['f1_vs_mouth_ci'])} | {f(v['exact'])} |"
+          for k, v in m["fake_by_method"].items()]
+    L += ["", "Tỉ lệ ảnh được nêu / thật sự đổi, và AUC vùng (ô đủ mẫu):", "", "| method | " + " | ".join(REGIONS) + " |",
+          "|---|" + "---:|" * len(REGIONS)]
+    L += [f"| {k} | " + " | ".join(f"{v['named'][r]:.2f} / {v['changed'][r]:.2f} (AUC {f(m['fake_region_auc'].get(k, {}).get(r))})"
+                                   for r in REGIONS) + " |" for k, v in m["fake_by_method"].items()]
     return "\n".join(L) + "\n"
 
 
 # ---------------------------------------------------------------- lưu, nạp, chạy
-def save_heads(path: Path, heads, thresholds, tap_layers, specialist: dict, config: dict) -> None:
+def save_heads(path: Path, heads, prior: torch.Tensor, thresholds, tap_layers, specialist: dict, config: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     torch.save({"state": {k: v.cpu() for k, v in heads.state_dict().items()}, "head_cfg": heads["main"].cfg,
-                "thresholds": [float(t) for t in thresholds], "regions": list(REGIONS), "tap_layers": list(tap_layers),
+                "method_prior": prior.cpu(), "thresholds": [float(t) for t in thresholds], "regions": list(REGIONS), "tap_layers": list(tap_layers),
                 "specialist": specialist, "config": config}, tmp)
     tmp.replace(path)
 
 
 def load_heads(path, device="cpu") -> tuple[nn.ModuleDict, dict]:
-    """(ModuleDict main/control ở eval(), metadata gồm thresholds, tap_layers, specialist)."""
+    """(ModuleDict main/control ở eval(), metadata gồm thresholds, method_prior, tap_layers, specialist)."""
     ck = torch.load(path, map_location="cpu", weights_only=True)
     if ck["regions"] != list(REGIONS):
         raise ValueError(f"thứ tự vùng của checkpoint khác code: {ck['regions']}")
     heads = nn.ModuleDict({k: SpatialRegionEvidenceHead(**ck["head_cfg"]) for k in ("main", "control")})
     heads.load_state_dict(ck.pop("state"))
+    ck.setdefault("method_prior", torch.full((len(METHODS), ck["head_cfg"]["grid"] ** 2), float("nan")))  # bản train đầu
     return heads.to(device).eval().requires_grad_(False), ck
 
 
@@ -545,7 +707,7 @@ def _write(out: Path, split: str, rep, fake, m: dict, meta: dict) -> dict:
 
 
 def run_train(spec: FrozenSpecialist, data_root, out_dir, *, epochs: int = 6, per_epoch: int = 24000, batch_size: int = 32,
-              lr: float = 5e-4, weight_decay: float = 1e-2, seed: int = 0, device="cpu", num_workers: int = 0,
+              fake_per_batch: int = 16, lr: float = 5e-4, weight_decay: float = 1e-2, seed: int = 0, device="cpu", num_workers: int = 0,
               specialist_raw_sha: str | None = None, max_train: int | None = None, max_val: int | None = None,
               n_boot: int = 500, force: bool = False) -> dict:
     out = Path(out_dir)
@@ -554,22 +716,25 @@ def run_train(spec: FrozenSpecialist, data_root, out_dir, *, epochs: int = 6, pe
     if not spec.tap_layers:
         raise ValueError("specialist phải có tap_layers")
     tr, va, fk = load_rep(data_root, "train"), load_rep(data_root, "val"), load_fake(data_root, "val")
-    if set(tr.tid) & (set(va.tid) | set(fk.tid)):
+    ft = load_fake(data_root, "train") if fake_per_batch > 0 else None
+    if (set(tr.tid) | (set(ft.tid) if ft is not None else set())) & (set(va.tid) | set(fk.tid)):
         raise LeakageError("tid trùng giữa train và val")
     cut = lambda d, n: d if n is None or n >= len(d) else d.sample(n=n, random_state=seed).reset_index(drop=True)  # noqa: E731
     tr, va, fk = cut(tr, max_train), cut(va, max_val), cut(fk, max_val)
     hashes = ffpp.data_hashes(data_root)
-    config = dict(epochs=epochs, per_epoch=per_epoch, batch_size=batch_size, lr=lr, weight_decay=weight_decay, seed=seed,
-                  max_train=max_train, max_val=max_val, tap_layers=list(spec.tap_layers), data_root=str(data_root),
+    config = dict(epochs=epochs, per_epoch=per_epoch, batch_size=batch_size, fake_per_batch=fake_per_batch, lr=lr,
+                  weight_decay=weight_decay, seed=seed, n_fake_train=0 if ft is None else len(ft), fake_weight=FAKE_WEIGHT,
+                  real_budget=REAL_BUDGET, max_train=max_train, max_val=max_val, tap_layers=list(spec.tap_layers), data_root=str(data_root),
                   map_weight=MAP_WEIGHT, real_weight=REAL_WEIGHT, max_cell_weight=MAX_CELL_WEIGHT, min_cell=MIN_CELL)
     kw = dict(batch_size=batch_size, device=device, num_workers=num_workers)
-    heads, log = fit(spec, tr, epochs=epochs, per_epoch=per_epoch, lr=lr, weight_decay=weight_decay, seed=seed, **kw)
+    heads, log, prior = fit(spec, tr, ft, epochs=epochs, per_epoch=per_epoch, fake_per_batch=fake_per_batch, lr=lr,
+                            weight_decay=weight_decay, seed=seed, **kw)
     # lưu trước khi chấm: lỗi lúc chấm không làm mất kết quả train (ngưỡng ghi lại sau)
-    save_heads(out / "head.pt", heads, [float("nan")] * len(REGIONS), spec.tap_layers, spec.provenance, config)
+    save_heads(out / "head.pt", heads, prior, [float("nan")] * len(REGIONS), spec.tap_layers, spec.provenance, config)
     io_utils.atomic_write_bytes(out / "train_log.csv", pd.DataFrame(log).to_csv(index=False).encode("utf-8"))
-    rep, fake = predict_rep(spec, heads, va, **kw), predict_fake(spec, heads, fk, **kw)
+    rep, fake = predict_rep(spec, heads, va, **kw), predict_fake(spec, heads, fk, prior, **kw)
     m = evaluate(rep, fake, n_boot=n_boot)
-    save_heads(out / "head.pt", heads, list(m["thresholds"].values()), spec.tap_layers, spec.provenance, config)
+    save_heads(out / "head.pt", heads, prior, list(m["thresholds"].values()), spec.tap_layers, spec.provenance, config)
     gates = {k: bool(v) for k, v in gate(m).items()}
     small = len(tr) < MIN_TRAIN or len(va) < MIN_VAL
     verdict = ("too_small: chạy thử, không kết luận" if small else "PASS: qua cổng Pha 2" if all(gates.values())
@@ -589,7 +754,7 @@ def run_eval(spec: FrozenSpecialist, heads, ck: dict, data_root, out_dir, split:
         raise ValueError("head.pt chưa có ngưỡng: lần train chưa chấm xong trên val")
     kw = dict(batch_size=batch_size, device=device, num_workers=num_workers)
     rep = predict_rep(spec, heads, load_rep(data_root, split), **kw)
-    fake = predict_fake(spec, heads, load_fake(data_root, split), **kw)
+    fake = predict_fake(spec, heads, load_fake(data_root, split), ck["method_prior"], **kw)
     m = evaluate(rep, fake, thresholds=np.array(ck["thresholds"]), n_boot=n_boot)
     hashes = ffpp.data_hashes(data_root)
     return _write(Path(out_dir), split, rep, fake, m, {
@@ -603,10 +768,11 @@ def main(argv=None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     t, e = sub.add_parser("train"), sub.add_parser("eval")
     t.add_argument("--run", required=True, help="thư mục run specialist (best.pt + run_info.json)")
-    t.add_argument("--out", default=None, help="mặc định: checkpoints/region_head/<tên run>")
+    t.add_argument("--out", default=None, help="mặc định: checkpoints/region_head/<tên run>_fake<K>")
     t.add_argument("--layers", default="12,18,24")
     t.add_argument("--epochs", type=int, default=6)
     t.add_argument("--per-epoch", type=int, default=24000, help="số rep mỗi epoch (mỗi rep đi kèm một ảnh real)")
+    t.add_argument("--fake-per-batch", type=int, default=16, help="số fake gốc FF++ train mỗi batch; 0 = chỉ rep và real")
     t.add_argument("--lr", type=float, default=5e-4)
     t.add_argument("--weight-decay", type=float, default=1e-2)
     t.add_argument("--seed", type=int, default=0)
@@ -628,7 +794,7 @@ def main(argv=None) -> None:
         run, layers = Path(a.run or ck["specialist"]["specialist_run"]), tuple(ck["tap_layers"])
     else:
         run, layers = Path(a.run), tuple(int(v) for v in a.layers.split(","))
-        out = Path(a.out) if a.out else Path("checkpoints/region_head") / run.resolve().name
+        out = Path(a.out) if a.out else Path("checkpoints/region_head") / f"{run.resolve().name}_fake{a.fake_per_batch}"
     info = json.loads((run / "run_info.json").read_text(encoding="utf-8"))
     root = a.data_root or info["config"]["data_root"]
     spec = FrozenSpecialist(run, tap_layers=layers, data_root=root, device=a.device)
@@ -639,8 +805,8 @@ def main(argv=None) -> None:
             raise ValueError("specialist khác lúc train đầu vùng")
         run_eval(spec, heads, ck, root, out, a.split, **kw)
     else:
-        run_train(spec, root, out, epochs=a.epochs, per_epoch=a.per_epoch, lr=a.lr, weight_decay=a.weight_decay, seed=a.seed,
-                  max_train=a.max_train, max_val=a.max_val, force=a.force, **kw)
+        run_train(spec, root, out, epochs=a.epochs, per_epoch=a.per_epoch, fake_per_batch=a.fake_per_batch, lr=a.lr,
+                  weight_decay=a.weight_decay, seed=a.seed, max_train=a.max_train, max_val=a.max_val, force=a.force, **kw)
     print((out / f"result_{a.split if a.cmd == 'eval' else 'val'}.md").read_text(encoding="utf-8"))
 
 

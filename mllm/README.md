@@ -84,10 +84,11 @@ python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/r
 # chạy thật
 python -m mllm.region_head train --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2
 # chỉ sau khi đã chốt trên val
-python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321 --split test --data-root C:\duy_output\preprocessing_v2
+python -m mllm.region_head eval --head checkpoints/region_head/raw_rep_s321_fake16 --split test --data-root C:\duy_output\preprocessing_v2
 ```
-- Cần `ffpp/e0/` sinh bằng `preprocessing/ffpp_labels_e0.py`. Specialist đóng băng; chỉ train đầu vùng và một đầu đối chứng (học trên ảnh real nên chỉ biết vị trí).
-- Ghi `checkpoints/region_head/<tên run>/`: `head.pt` (hai đầu + ngưỡng vùng fit trên val), `result_<split>.{md,json}`, `scores_{rep,fake}_<split>.parquet`, `train_log.csv`. Đã có `head.pt` thì từ chối, trừ khi thêm `--force`.
+- Cần `ffpp/e0/` sinh bằng `preprocessing/ffpp_labels_e0.py`, gồm phần `--splits train_fake`. Specialist đóng băng; chỉ train đầu vùng và một đầu đối chứng (học trên ảnh real nên chỉ biết vị trí).
+- Mỗi batch: 32 rep + 32 real + 16 fake gốc FF++ train (đều theo method). `--fake-per-batch 0` = chỉ rep và real, như lần train đầu.
+- Ghi `checkpoints/region_head/<tên run>_fake<K>/`: `head.pt` (hai đầu, ngưỡng vùng fit trên val, mask trung bình từng method), `result_<split>.{md,json}`, `scores_{rep,fake}_<split>.parquet`, `train_log.csv`. Đã có `head.pt` thì từ chối, trừ khi thêm `--force`.
 - Số chính: Part-AUC trong từng method trên nhãn E0. Cổng nằm ở `gate` trong `region_head.py`; `eval --split test` chỉ báo cáo, không fit gì.
 
 ---
