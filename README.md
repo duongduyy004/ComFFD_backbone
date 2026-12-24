@@ -117,6 +117,16 @@ PowerShell, thư mục `detector/`, đã activate `.venv`; `$cfg` = YAML của a
    python -m ffd.cli calib --run backbones/clip_vit_l14/lora/checkpoints/<run_name>
    ```
 
+6. **Cross-dataset** (DFD, UADFV, WildDeepfake; dữ liệu do `preprocessing/{dfd,uadfv,wilddeepfake}.py` sinh). Chọn bộ cần chấm ở
+   dòng `test` của `configs/cross_test.yaml` (một hoặc nhiều bộ), rồi chạy:
+   ```powershell
+   python -m ffd.cross_test --config configs/cross_test.yaml
+   ```
+   Kết quả ở `cross-test/<bộ>/<run>/{result.json,result.md,scores.parquet}`, không ghi gì vào thư mục checkpoint. Bộ nào đủ 9 run
+   `<arm>_s{42,321,2026}` thì có `cross-test/<bộ>/report.md`; `cross-test/summary.md` gộp các bộ và áp tiêu chí ghi sẵn trong
+   `ffd/cross_report.py` (không sửa tiêu chí sau khi xem kết quả). Run đã chấm được bỏ qua, chấm lại thì thêm `--force`.
+   Trên Colab dùng `notebooks/colab_eval_cross.ipynb`.
+
 Mỗi epoch in một dòng (stderr). Sau eval in bảng `dataset, n_frames, ACC, AUC, PREC, RECALL, F1, AUC_video`.
 `--no-progress` (mọi lệnh, đặt sau tên lệnh) tắt thanh tiến trình. `eval` mà đã có `result.json` thì phải thêm `--force`.
 

@@ -1,0 +1,20 @@
+# Chấm cross-dataset:  python -m ffd.cross_test --config configs/cross_test.yaml   (chạy từ thư mục detector)
+# Muốn chấm bộ nào thì sửa dòng `test`: DFD | UADFV | WildDeepFake, một hoặc nhiều bộ.
+test: [DFD]
+
+# Kết quả của preprocessing/{dfd,uadfv,wilddeepfake}.py (thư mục chứa test/ và manifest.parquet)
+data:
+  DFD: "C:/duy_output/DFD"
+  UADFV: "C:/duy_output/UADFV"
+  WildDeepFake: "C:/duy_output/WildDeepFake"
+
+# Dữ liệu FF++ lúc train: chỉ đọc manifest và params.json để kiểm hash
+data_root: "C:/duy_output/preprocessing_v2"
+
+# Run chấm: <ckpt_root>/<arm>_s<seed>/ (best.pt, run_info.json, done.flag)
+ckpt_root: "backbones/clip_vit_l14/lora/checkpoints"
+arms: [raw, raw_rep, raw_rep_filt]
+seeds: [42, 321, 2026]
+
+# Kết quả: <out>/<bộ>/<run>/{result.json, result.md, scores.parquet}, <out>/<bộ>/report.md, <out>/summary.md
+out: "cross-test"

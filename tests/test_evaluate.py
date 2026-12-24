@@ -97,7 +97,7 @@ def test_eval_rejects_changed_data(trained, data_root, tmp_path):
 
 
 def test_eval_guard():
-    for w in ("ffpp_val", "ffpp_test", "celebdf"):
+    for w in ("ffpp_val", "ffpp_test", "celebdf", "DFD", "UADFV", "WildDeepFake"):
         allow_read("eval", w)
     for w in ("ffpp_train", "ffpp_aug", "whatever"):
         with pytest.raises(LeakageError):
