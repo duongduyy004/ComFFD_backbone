@@ -3,9 +3,9 @@
 #   python -m mllm.cli smoke    --config configs/mllm/qwen3vl_4b_s1_residual.yaml --steps 5
 #   python -m mllm.cli train-s1 --config configs/mllm/qwen3vl_4b_s1_residual.yaml
 data_root: C:\duy_output\preprocessing_v2
-specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321
 ckpt_root: checkpoints/mllm
-run_name: qwen3vl_4b_s1_residual
+run_name: qwen3vl_4b_s1_residual_raw_rep_s321
 seed: 0
 
 vlm_family: qwen_vl

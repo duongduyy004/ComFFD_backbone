@@ -1,9 +1,9 @@
-# `detector/mllm` — CompFFD-MLLM v2 (Qwen3-VL / Qwen3.5 + `raw_rep_filt`)
+# `detector/mllm` — CompFFD-MLLM v2 (Qwen3-VL / Qwen3.5 + `raw_rep_s321`)
 
-Gói song song với `detector/ffd/`, tích hợp **`raw_rep_filt/best.pt`** (`CLIP ViT-L/14 + LoRA`) với **`Qwen3-VL-4B-Instruct`** (chính) / **`Qwen3.5-4B`** (phụ) qua kiến trúc v2:
+Gói song song với `detector/ffd/`, tích hợp **`raw_rep_s321/best.pt`** (`CLIP ViT-L/14 + LoRA`) với **`Qwen3-VL-4B-Instruct`** (chính) / **`Qwen3.5-4B`** (phụ) qua kiến trúc v2:
 
 1. **Đầu vào & Nhánh Generalist (`512×512`):**
-   - Mỗi nhánh resize thẳng 1 lần từ crop gốc: Qwen về `512×512` (`vlm_native_resize: true`, lưới **`16×16 = 256` tokens** khớp 1-1 với `raw_rep_filt @ 224`), specialist về `224×224`; không ảnh nào đi qua kích thước trung gian. Lúc train hai nhánh dùng chung một bộ tham số `StrongAug + flip`: nhánh 224 trùng từng bit với `train_transform` của ffd; nhánh 512 nhân σ/kernel blur theo tỉ lệ `512/224`, nhiễu cùng σ mỗi pixel, cùng tỉ lệ down-up, cùng QF JPEG.
+   - Mỗi nhánh resize thẳng 1 lần từ crop gốc: Qwen về `512×512` (`vlm_native_resize: true`, lưới **`16×16 = 256` tokens** khớp 1-1 với `raw_rep_s321 @ 224`), specialist về `224×224`; không ảnh nào đi qua kích thước trung gian. Lúc train hai nhánh dùng chung một bộ tham số `StrongAug + flip`: nhánh 224 trùng từng bit với `train_transform` của ffd; nhánh 512 nhân σ/kernel blur theo tỉ lệ `512/224`, nhiễu cùng σ mỗi pixel, cùng tỉ lệ down-up, cùng QF JPEG.
    - Mở LoRA trên **`K = 8` block cuối** (`blocks.16..23`, `qkv, proj`, `lr = 2e-5`); 16 block đầu & `merger` đóng băng.
    - Tùy chọn `specialist_tap_layers: [12, 18, 24]` để gộp đa tầng CLIP ViT-L/14 bằng LayerNorm + Softmax học được.
 2. **Fusion (`PA-F1` Interleaving / `PA-F2` Residual):**
@@ -42,14 +42,14 @@ python -m mllm.cli smoke --config configs/mllm/qwen3vl_4b_s1_residual.yaml --ste
 ```powershell
 python -m mllm.cli train-s1 --config configs/mllm/qwen3vl_4b_s1.yaml
 ```
-Kết quả lưu tại `checkpoints/mllm/qwen3vl_4b_s1/`:
+Kết quả lưu tại `checkpoints/mllm/qwen3vl_4b_s1_raw_rep_s321/`:
 - `best/projector.pt` + `best/lora_adapter/det/`,
 - `scores_{val,ffpp_test,celebdf}.parquet` (gồm `logit`, `logit_max_part`, `logit_{eyes,nose,mouth,skin}`),
 - `result_mllm.md` & `result_mllm.json`.
 
 ### Bước 3: Chấm kèm `rep_test` cho Stage 1 (Nhóm C1 Direct Part-Probing)
 ```powershell
-python -m mllm.cli eval --run checkpoints/mllm/qwen3vl_4b_s1 --datasets val,ffpp_test,celebdf --rep-test
+python -m mllm.cli eval --run checkpoints/mllm/qwen3vl_4b_s1_raw_rep_s321 --datasets val,ffpp_test,celebdf --rep-test
 ```
 
 ### Bước 4: Huấn luyện Stage 2 (`"explain"` — 2a Diverse Warm-up + 2b Counterfactual GRPO)
@@ -60,15 +60,15 @@ Theo dõi đứng hình trong `train_log.csv`: xem `frac_zero_adv` / `frac_zero_
 
 ### Bước 5: Đánh giá đầy đủ & Suy luận
 ```powershell
-python -m mllm.cli eval --run checkpoints/mllm/qwen3vl_4b_s2_cf --datasets val,ffpp_test,celebdf --rep-test
-python -m mllm.cli infer --run checkpoints/mllm/qwen3vl_4b_s2_cf --image <duong_dan_anh.jpg>
+python -m mllm.cli eval --run checkpoints/mllm/qwen3vl_4b_s2_cf_raw_rep_s321 --datasets val,ffpp_test,celebdf --rep-test
+python -m mllm.cli infer --run checkpoints/mllm/qwen3vl_4b_s2_cf_raw_rep_s321 --image <duong_dan_anh.jpg>
 ```
 
 ---
 
 ## Probe H0: token specialist có thông tin vùng không? (branch `feat/llm-integration`)
 ```powershell
-python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt --data-root C:\duy_output\preprocessing_v2
+python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321 --data-root C:\duy_output\preprocessing_v2
 ```
 - Cần `ffpp/manifest_aug_val.parquet` trong `data_root`. Chỉ đọc FF++ train/val.
 - Ghi `checkpoints/probe_h0/{result_h0.md, result_h0.json, scores_h0.parquet}`. Quy tắc kết luận nằm ở `verdict` trong `probe_h0.py`.

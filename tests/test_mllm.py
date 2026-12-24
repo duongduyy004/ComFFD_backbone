@@ -966,6 +966,7 @@ def test_lora_coverage_qwen35(tiny, tmp_path):
     assert lora_coverage(mvl.vlm) == 1.0
 
 
+MLLM_SPECIALIST = "raw_rep_s321"
 QWEN3_YAMLS = {
     "qwen3vl_4b_s1": ("qwen_vl", "Qwen/Qwen3-VL-4B-Instruct"),
     "qwen3vl_2b_s1": ("qwen_vl", "Qwen/Qwen3-VL-2B-Instruct"),
@@ -985,7 +986,9 @@ def test_qwen3_yamls_load():
     cfg_dir = Path(__file__).resolve().parents[1] / "configs" / "mllm"
     for name, (fam, repo) in QWEN3_YAMLS.items():
         cfg = load_mllm_config(cfg_dir / f"{name}.yaml")
-        assert cfg.vlm_family == fam and cfg.vlm_name == repo and cfg.run_name == name
+        assert cfg.vlm_family == fam and cfg.vlm_name == repo
+        # specialist_run ngoài config_hash: run_name phải mang tên nền để không resume nhầm run trên nền khác
+        assert cfg.specialist_run.name == MLLM_SPECIALIST and cfg.run_name == f"{name}_{MLLM_SPECIALIST}"
         if fam == "qwen_vl":
             assert cfg.vlm_image_size == 512
             assert cfg.vlm_native_resize is True and cfg.projector_downsample is False
@@ -995,7 +998,8 @@ def test_qwen3_yamls_load():
         if "qwen35" in name:
             assert {"in_proj_qkv", "in_proj_z", "out_proj"} <= set(cfg.lora_targets)
         if "_s2_" in name:
-            assert str(cfg.init_from).replace("\\", "/").endswith(name.split("_s2_")[0] + "_s1")
+            assert str(cfg.init_from).replace("\\", "/").endswith(
+                name.split("_s2_")[0] + f"_s1_{MLLM_SPECIALIST}")
     assert not list(cfg_dir.glob("qwen25*"))
 
 
@@ -2235,5 +2239,5 @@ def test_qwen3vl_2b_s2_matches_4b_except_backbone():
         d2, d4 = dataclasses.asdict(c2), dataclasses.asdict(c4)
         diff = {k for k in d2 if d2[k] != d4[k]}
         assert {"vlm_name", "run_name", "init_from"} <= diff <= {"vlm_name", "run_name", "init_from", "grad_checkpointing"}, (sfx, diff)
-        assert c2.init_from == Path("checkpoints/mllm/qwen3vl_2b_s1")
+        assert c2.init_from == Path(f"checkpoints/mllm/qwen3vl_2b_s1_{MLLM_SPECIALIST}")
         assert c2.grad_checkpointing == c1.grad_checkpointing

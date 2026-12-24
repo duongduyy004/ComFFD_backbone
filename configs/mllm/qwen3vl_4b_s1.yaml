@@ -1,16 +1,16 @@
-# Stage 1 v2 (PA-F1 Interleaving): Qwen3-VL-4B-Instruct + raw_rep_filt đóng băng (RTX 5060 Ti 16 GB).
+# Stage 1 v2 (PA-F1 Interleaving): Qwen3-VL-4B-Instruct + raw_rep_s321 đóng băng (RTX 5060 Ti 16 GB).
 # Chạy từ detector/:
 #   python -m mllm.cli smoke    --config configs/mllm/qwen3vl_4b_s1.yaml --steps 5
 #   python -m mllm.cli train-s1 --config configs/mllm/qwen3vl_4b_s1.yaml
 data_root: C:\duy_output\preprocessing_v2
-specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321
 ckpt_root: checkpoints/mllm
-run_name: qwen3vl_4b_s1
+run_name: qwen3vl_4b_s1_raw_rep_s321
 seed: 0
 
 vlm_family: qwen_vl # auto | qwen_vl | llava | gemma3 | causal_lm
 vlm_class: AutoModelForImageTextToText
-vlm_image_size: 512 # patch 16 x merge 2 -> lưới 16x16 = 256 token, khớp 1-1 lưới 16x16 raw_rep_filt
+vlm_image_size: 512 # patch 16 x merge 2 -> lưới 16x16 = 256 token, khớp 1-1 lưới 16x16 raw_rep_s321
 vlm_native_resize: true # resize 1 lần từ ảnh crop gốc sang 512x512 (tránh phóng ngược từ 224)
 vlm_name: Qwen/Qwen3-VL-4B-Instruct
 vlm_chat_template: auto
@@ -27,7 +27,7 @@ freeze_vlm_vision: true
 grad_checkpointing: false
 
 use_specialist: true
-use_mask_channel: false # Gate 0: dùng raw_rep_filt (không mask_loss)
+use_mask_channel: false # Gate 0: dùng raw_rep_s321 (không mask_loss)
 specialist_tap_layers: [] # tùy chọn: [12, 18, 24] để gộp đa tầng CLIP ViT-L/14
 fusion_mode: interleave # PA-F1: xen kẽ chuẩn 3D M-RoPE (515 tokens); dự phòng: residual
 projector_downsample: false # giữ nguyên lưới 16x16 = 256 spatial tokens (bỏ Conv2d k=2,s=2)

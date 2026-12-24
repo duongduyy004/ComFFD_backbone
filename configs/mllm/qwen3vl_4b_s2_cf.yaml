@@ -2,10 +2,10 @@
 # Chạy từ detector/:
 #   python -m mllm.cli train-s2 --config configs/mllm/qwen3vl_4b_s2_cf.yaml
 data_root: C:\duy_output\preprocessing_v2
-specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321
 ckpt_root: checkpoints/mllm
-run_name: qwen3vl_4b_s2_cf
-init_from: checkpoints/mllm/qwen3vl_4b_s1
+run_name: qwen3vl_4b_s2_cf_raw_rep_s321
+init_from: checkpoints/mllm/qwen3vl_4b_s1_raw_rep_s321
 seed: 0
 
 vlm_family: qwen_vl            # khớp Stage 1 (init_from)

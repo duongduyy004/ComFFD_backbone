@@ -1,9 +1,9 @@
 # Stage 2 v2 (Backbone phụ): Qwen3.5-4B Counterfactual GRPO trên adapter "explain".
 data_root: C:\duy_output\preprocessing_v2
-specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt
+specialist_run: backbones/clip_vit_l14/lora/checkpoints/raw_rep_s321
 ckpt_root: checkpoints/mllm
-run_name: qwen35_4b_s2_cf
-init_from: checkpoints/mllm/qwen35_4b_s1
+run_name: qwen35_4b_s2_cf_raw_rep_s321
+init_from: checkpoints/mllm/qwen35_4b_s1_raw_rep_s321
 seed: 0
 
 vlm_family: qwen_vl
