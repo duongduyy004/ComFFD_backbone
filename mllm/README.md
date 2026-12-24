@@ -66,6 +66,15 @@ python -m mllm.cli infer --run checkpoints/mllm/qwen3vl_4b_s2_cf --image <duong_
 
 ---
 
+## Probe H0: token specialist có thông tin vùng không? (branch `feat/llm-integration`)
+```powershell
+python -m mllm.probe_h0 --run backbones/clip_vit_l14/lora/checkpoints/raw_rep_filt --data-root C:\duy_output\preprocessing_v2
+```
+- Cần `ffpp/manifest_aug_val.parquet` trong `data_root`. Chỉ đọc FF++ train/val.
+- Ghi `checkpoints/probe_h0/{result_h0.md, result_h0.json, scores_h0.parquet}`. Quy tắc kết luận nằm ở `verdict` trong `probe_h0.py`.
+
+---
+
 ## 3. Chạy Unit Test trên CPU (không cần GPU/mạng)
 ```powershell
 python -m pytest tests/test_mllm.py -v
