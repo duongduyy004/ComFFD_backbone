@@ -17,7 +17,7 @@ from . import stats
 from .io_utils import write_json_atomic
 from .tables import md, write_text_atomic
 
-DATASETS = ("DFD", "UADFV", "WildDeepFake")
+DATASETS = ("DFD", "UADFV", "WildDeepfake")
 ARMS = ("raw", "raw_rep", "raw_rep_filt")
 SEEDS = (42, 321, 2026)
 PAIRS = (("raw_rep", "raw"), ("raw_rep_filt", "raw"), ("raw_rep_filt", "raw_rep"))

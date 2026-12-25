@@ -11,7 +11,7 @@ from .io_utils import atomic_write_bytes
 
 RESULT_HEAD = ["dataset", "n_frames", "ACC", "AUC", "PREC", "RECALL", "F1", "AUC_video"]
 _KEYS = ["acc", "auc", "precision", "recall", "f1"]  # theo thứ tự ACC, AUC, PREC, RECALL, F1
-DATASETS = ("val", "ffpp_test", "celebdf", "DFD", "UADFV", "WildDeepFake")
+DATASETS = ("val", "ffpp_test", "celebdf", "DFD", "UADFV", "WildDeepfake")
 
 
 def f4(v) -> str:

@@ -33,7 +33,7 @@ from .model import Detector
 from .train import score_frames
 
 DATASETS = ("val", "ffpp_test", "celebdf")
-EXTERNAL = ("DFD", "UADFV", "WildDeepFake")  # do preprocessing/{dfd,uadfv,wilddeepfake}.py sinh, cùng định dạng với celebdf/
+EXTERNAL = ("DFD", "UADFV", "WildDeepfake")  # do preprocessing/{dfd,uadfv,wilddeepfake}.py sinh, cùng định dạng với celebdf/
 _GUARD = {"val": "ffpp_val", "ffpp_test": "ffpp_test", "celebdf": "celebdf"}
 _SCORE_COLS = ["video_id", "frame_idx", "label", "method", "logit"]
 
@@ -92,7 +92,7 @@ def evaluate_run(run, *, data_root=None, datasets=DATASETS, vision_config=None, 
     `celebdf_name` != "celebdf" (vd "celebdf_full"): chỉ chấm Celeb-DF từ <data_root>/<celebdf_name>/, bỏ kiểm hash
     manifest Celeb-DF so với lúc train (tập preprocess khác), ghi scores_<name>.parquet + result_<name>.{json,md}
     và KHÔNG đụng result.json / scores_celebdf.parquet cũ. Trạng thái: chưa chạy thử.
-    `external` (DFD | UADFV | WildDeepFake): chỉ chấm bộ đó ở `external_dir`; ghi scores.parquet (thêm cột cluster),
+    `external` (DFD | UADFV | WildDeepfake): chỉ chấm bộ đó ở `external_dir`; ghi scores.parquet (thêm cột cluster),
     result.{json,md} vào `out_dir`, không ghi gì vào thư mục run. Dùng qua `python -m ffd.cross_test`."""
     run = Path(run)
     if external is not None:

@@ -19,7 +19,7 @@ def assert_subset(subset: str, allowed: set, what: str) -> None:
 
 _TRAIN_ALLOWED = {"ffpp_train", "ffpp_val", "ffpp_aug"}
 # eval của best.pt: val (cho result.json), test, Celeb-DF và các bộ cross-dataset (chỉ đánh giá)
-_EVAL_ALLOWED = {"ffpp_val", "ffpp_test", "celebdf", "DFD", "UADFV", "WildDeepFake"}
+_EVAL_ALLOWED = {"ffpp_val", "ffpp_test", "celebdf", "DFD", "UADFV", "WildDeepfake"}
 
 
 def allow_read(stage: Literal["train", "eval"], what: str) -> None:
